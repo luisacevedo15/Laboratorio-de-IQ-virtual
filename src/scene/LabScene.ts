@@ -1,0 +1,1401 @@
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { LabAudioEngine } from '../sim/audio';
+import { HoseId, SimConfig } from '../sim/config';
+import { HydraulicEngine } from '../sim/engine';
+import { buildLabAndRig, InteractableHandle, InteractableKind, RigBuildResult } from './buildRig';
+
+/** Maximum first-person interaction & reticle focus reach (m) */
+export const INTERACT_DISTANCE = 3.2;
+
+/** Verified previous close-up FOV (40°) and low-parallax telephoto reading FOV (22°) */
+const ZOOM_REF_FOV_DEG = 40;
+const ZOOM_TELE_FOV_DEG = 22;
+const ZOOM_REF_HALF_TAN = Math.tan(THREE.MathUtils.degToRad(ZOOM_REF_FOV_DEG * 0.5));
+const ZOOM_TELE_HALF_TAN = Math.tan(THREE.MathUtils.degToRad(ZOOM_TELE_FOV_DEG * 0.5));
+const ZOOM_TELE_DIST_SCALE = ZOOM_REF_HALF_TAN / ZOOM_TELE_HALF_TAN;
+
+export interface HoverInfo {
+  id: string;
+  kind: InteractableKind;
+  label: string;
+  hint: string;
+  isFaultyHose?: boolean;
+  screenX: number;
+  screenY: number;
+  pointerLocked: boolean;
+}
+
+export interface ZoomInfo {
+  id: string;
+  kind: InteractableKind;
+  label: string;
+  piezoIndex?: number;
+}
+
+export type ValveKind = 'discharge_valve' | 'feed_valve' | 'drain_valve' | 'gate_valve';
+
+export interface ValveInspectionInfo {
+  id: string;
+  kind: ValveKind;
+  label: string;
+}
+
+export interface LabSceneCallbacks {
+  onHoverChange: (hover: HoverInfo | null) => void;
+  onZoomChange: (zoom: ZoomInfo | null) => void;
+  onValveInspect?: (valve: ValveInspectionInfo) => void;
+  onPointerLockChange: (locked: boolean) => void;
+  onDrainToggled?: (open: boolean) => void;
+  onLoupeMagStep?: (dir: 1 | -1) => void;
+  onWebGLError?: (msg: string) => void;
+}
+
+function detectSoftwareGl(): boolean {
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param) ?? '');
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
+export class LabSceneController {
+  private container: HTMLElement;
+  private engine: HydraulicEngine;
+  private audio: LabAudioEngine;
+  private callbacks: LabSceneCallbacks;
+
+  private isSoftwareGl: boolean;
+  private renderer!: THREE.WebGLRenderer;
+  private scene!: THREE.Scene;
+  private camera!: THREE.PerspectiveCamera;
+  private rig!: RigBuildResult;
+  private envRT: THREE.WebGLRenderTarget | null = null;
+
+  // Animation loop state
+  private frameId = 0;
+  private destroyed = false;
+  private paused = false;
+  private clipboardOpen = false;
+  private inspectionOpen = false;
+  private lastTimestamp = 0;
+  private elapsedSec = 0;
+
+  // First-person player state (eye height 1.65 m, centered to frame wall bench, tanks & perpendicular right wing)
+  private readonly eyeHeight = 1.65;
+  private playerPos = new THREE.Vector3(-0.18, 1.65, 2.58);
+  private yaw = 0.0;
+  private pitch = 0.01;
+  private keys: Record<string, boolean> = {};
+
+  // Mouse look & valve drag state
+  private pointerLocked = false;
+  private draggingLook = false;
+  private draggingValve: InteractableHandle | null = null;
+  private valveDragDist = 0;
+  private valveDidDrag = false;
+  private pointerDownPos = new THREE.Vector2();
+  private lastPointerPos = new THREE.Vector2();
+  private pointerMovedDist = 0;
+  private pointerNdc = new THREE.Vector2(0, 0);
+  private pointerScreen = new THREE.Vector2(0, 0);
+  private lastRaycastMs = 0;
+
+  // Hover & highlight state
+  private interactableById: Map<string, InteractableHandle> = new Map();
+  private hovered: InteractableHandle | null = null;
+  private lastHoverFaulty = false;
+  private lastHoverLocked = false;
+  private lastHoverScreenX = -1;
+  private lastHoverScreenY = -1;
+  private highlightedMeshes: Map<THREE.Mesh, THREE.Color> = new Map();
+
+  // Smooth zoom state
+  private activeZoom: InteractableHandle | null = null;
+  private returningFromZoom = false;
+  private zoomPanY = 0;
+  private zoomDistCurrent = 0.30;
+  private currentFov = 58;
+  private zoomViewOffsetFrac = 0; // Dynamically centers instrument inside left panel next to clipboard
+
+  // Real second-pass optical laboratory magnifier (zero CSS blur, perpendicular OrthographicCamera)
+  private loupeActive = false;
+  private loupeDragging = false;
+  private loupeScreenX = 0;
+  private loupeScreenY = 0;
+  private loupeMag = 3.0;
+  private loupeDiameterPx = 232;
+  private loupeCamera = new THREE.OrthographicCamera(-0.025, 0.025, 0.025, -0.025, 0.05, 3.0);
+  private loupeRT: THREE.WebGLRenderTarget | null = null;
+  private loupeRTSize = 0;
+  private loupeCompositeScene = new THREE.Scene();
+  private loupeCompositeCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 2);
+  private loupeCompositeGeo: THREE.CircleGeometry | null = null;
+  private loupeCompositeMat: THREE.MeshBasicMaterial | null = null;
+
+  // Cached telephoto obstacle-clearance guard (avoids redundant per-frame raycasts when stationary)
+  private cachedObstacleItem: InteractableHandle | null = null;
+  private cachedObstacleRefDist = -1;
+  private cachedObstacleTargetY = -999;
+  private cachedObstacleSafeDist = 0.5;
+
+  // Pre-allocated math helpers (zero GC in render loop)
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly obstacleRaycaster = new THREE.Raycaster();
+  private readonly moveForward = new THREE.Vector3();
+  private readonly moveRight = new THREE.Vector3();
+  private readonly moveDelta = new THREE.Vector3();
+  private readonly nextPos = new THREE.Vector3();
+  private readonly tmpTargetPos = new THREE.Vector3();
+  private readonly tmpCamGoal = new THREE.Vector3();
+  private readonly tmpObstacleOrigin = new THREE.Vector3();
+  private readonly tmpLookMat = new THREE.Matrix4();
+  private readonly tmpGoalQuat = new THREE.Quaternion();
+  private readonly tmpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  private readonly upVec = new THREE.Vector3(0, 1, 0);
+  private readonly tmpLoupePlane = new THREE.Plane();
+  private readonly tmpLoupeNdc = new THREE.Vector2();
+  private readonly tmpLoupeHit = new THREE.Vector3();
+  private readonly tmpCamOffset = new THREE.Vector3();
+
+  // Room walking bounds
+  private readonly roomBounds = {
+    minX: -3.95,
+    maxX: 4.55,
+    minZ: -2.15,
+    maxZ: 3.75,
+  };
+
+  constructor(
+    container: HTMLElement,
+    config: SimConfig,
+    engine: HydraulicEngine,
+    audio: LabAudioEngine,
+    callbacks: LabSceneCallbacks,
+  ) {
+    this.container = container;
+    this.engine = engine;
+    this.audio = audio;
+    this.callbacks = callbacks;
+    this.isSoftwareGl = detectSoftwareGl();
+
+    try {
+      this.initThree(config);
+      this.bindEvents();
+      this.lastTimestamp = performance.now();
+      this.tick(this.lastTimestamp);
+    } catch (err) {
+      this.callbacks.onWebGLError?.(
+        err instanceof Error ? err.message : 'No se pudo inicializar WebGL en este navegador.',
+      );
+    }
+  }
+
+  private initThree(config: SimConfig): void {
+    const width = Math.max(1, this.container.clientWidth);
+    const height = Math.max(1, this.container.clientHeight);
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: !this.isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    renderer.setSize(width, height);
+    renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 0.96;
+    renderer.shadowMap.enabled = !this.isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer = renderer;
+
+    renderer.domElement.style.display = 'block';
+    renderer.domElement.style.width = '100%';
+    renderer.domElement.style.height = '100%';
+    this.container.appendChild(renderer.domElement);
+
+    // Scene & subtle depth fog matching warm concrete laboratory walls
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0xb8bcb8);
+    scene.fog = new THREE.FogExp2(0xb8bcb8, 0.016);
+    this.scene = scene;
+
+    // Mandatory studio environment reflection map (RoomEnvironment) for realistic metallic Hg, brass, steel & glass
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04);
+    this.envRT = envTex;
+    scene.environment = envTex.texture;
+    pmrem.dispose();
+
+    // Camera
+    const camera = new THREE.PerspectiveCamera(58, width / height, 0.04, 45);
+    camera.position.copy(this.playerPos);
+    this.tmpEuler.set(this.pitch, this.yaw, 0, 'YXZ');
+    camera.quaternion.setFromEuler(this.tmpEuler);
+    this.camera = camera;
+
+    // Balanced industrial laboratory lighting (high contrast without blowing out white rulers)
+    const hemi = new THREE.HemisphereLight(0xeef3f7, 0x6f7578, 0.78);
+    scene.add(hemi);
+
+    const keyLight = new THREE.DirectionalLight(0xfff7ec, 1.18);
+    keyLight.position.set(2.8, 4.4, 3.2);
+    keyLight.castShadow = !this.isSoftwareGl;
+    keyLight.shadow.mapSize.set(1024, 1024);
+    keyLight.shadow.camera.left = -4.2;
+    keyLight.shadow.camera.right = 4.2;
+    keyLight.shadow.camera.top = 3.6;
+    keyLight.shadow.camera.bottom = -2.0;
+    keyLight.shadow.camera.near = 0.5;
+    keyLight.shadow.camera.far = 12;
+    keyLight.shadow.bias = -0.0005;
+    keyLight.shadow.normalBias = 0.02;
+    scene.add(keyLight);
+
+    // Soft cool daylight fill from left laboratory windows
+    const fillLight = new THREE.DirectionalLight(0xd8e8f8, 0.45);
+    fillLight.position.set(-4.2, 2.8, 1.4);
+    scene.add(fillLight);
+
+    // Subtle overhead fill focused on instrumentation plane for crisp millimeter legibility
+    const rigFill = new THREE.PointLight(0xffffff, 0.65, 8.5, 1.6);
+    rigFill.position.set(-0.1, 2.80, -0.30);
+    scene.add(rigFill);
+
+    // Build complete procedural laboratory & hydraulic rig
+    const maxAniso = renderer.capabilities.getMaxAnisotropy();
+    const maxTexSize = renderer.capabilities.maxTextureSize;
+    this.rig = buildLabAndRig(scene, config, maxAniso, maxTexSize, this.isSoftwareGl);
+    this.interactableById.clear();
+    for (const item of this.rig.interactables) {
+      this.interactableById.set(item.id, item);
+    }
+
+    // Initial visual sync so frame 1 already shows accurate Q0 heights
+    this.rig.updateFromSnapshot(this.engine.getSnapshot(), 0.016, 0);
+
+    // Prepare circular composite mesh for real second-pass optical loupe
+    this.loupeCompositeGeo = new THREE.CircleGeometry(1, 72);
+    this.loupeCompositeMat = new THREE.MeshBasicMaterial({
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: true,
+    });
+    const loupeMesh = new THREE.Mesh(this.loupeCompositeGeo, this.loupeCompositeMat);
+    loupeMesh.frustumCulled = false;
+    this.loupeCompositeScene.add(loupeMesh);
+
+    if (!this.isSoftwareGl) {
+      renderer.compile(scene, camera);
+    }
+  }
+
+  public setPaused(paused: boolean): void {
+    this.paused = paused;
+    if (paused) {
+      this.keys = {};
+      this.draggingLook = false;
+      this.draggingValve = null;
+      if (document.pointerLockElement === this.renderer?.domElement) {
+        document.exitPointerLock?.();
+      }
+    }
+  }
+
+  public setClipboardOpen(open: boolean): void {
+    this.clipboardOpen = open;
+    if (open) {
+      this.keys = {};
+      this.draggingLook = false;
+      if (document.pointerLockElement === this.renderer?.domElement) {
+        document.exitPointerLock?.();
+      }
+    }
+  }
+
+  public setInspectionOpen(open: boolean): void {
+    this.inspectionOpen = open;
+    if (open) {
+      this.keys = {};
+      this.draggingLook = false;
+      this.draggingValve = null;
+      this.clearHighlights();
+      this.hovered = null;
+      this.callbacks.onHoverChange(null);
+      if (document.pointerLockElement === this.renderer?.domElement) {
+        document.exitPointerLock?.();
+      }
+    }
+  }
+
+  public exitZoom(): void {
+    if (!this.activeZoom) return;
+    this.activeZoom = null;
+    this.returningFromZoom = true;
+    this.zoomPanY = 0;
+    this.loupeActive = false;
+    this.loupeDragging = false;
+    this.callbacks.onZoomChange(null);
+  }
+
+  public isZoomed(): boolean {
+    return this.activeZoom !== null;
+  }
+
+  public setLoupeState(
+    active: boolean,
+    screenX: number,
+    screenY: number,
+    magnification: number,
+    diameterPx = 232,
+  ): void {
+    this.loupeActive = active;
+    this.loupeScreenX = screenX;
+    this.loupeScreenY = screenY;
+    this.loupeMag = THREE.MathUtils.clamp(magnification, 1.5, 6.0);
+    this.loupeDiameterPx = Math.max(120, Math.round(diameterPx));
+  }
+
+  public setLoupeDragging(dragging: boolean): void {
+    this.loupeDragging = dragging;
+  }
+
+  private isFixedDetailZoom(item: InteractableHandle | null): boolean {
+    return item !== null && (item.kind === 'venturi_hg' || item.kind === 'piezo');
+  }
+
+  private getDetailZoomDist(item: InteractableHandle): number {
+    const base = item.zoomDist ?? 0.30;
+    const minD = item.zoomMinDist ?? Math.max(0.16, base * 0.62);
+    return Math.min(base, minD + 0.05);
+  }
+
+  public adjustZoomDistance(deltaM: number): void {
+    if (!this.activeZoom || this.isFixedDetailZoom(this.activeZoom)) return;
+    const base = this.activeZoom.zoomDist ?? 0.30;
+    const minD = this.activeZoom.zoomMinDist ?? Math.max(0.14, base * 0.55);
+    const maxD = this.activeZoom.zoomMaxDist ?? Math.max(base * 1.45, 0.62);
+    this.zoomDistCurrent = THREE.MathUtils.clamp(this.zoomDistCurrent + deltaM, minD, maxD);
+  }
+
+  public setZoomPreset(mode: 'full' | 'detail'): void {
+    if (!this.activeZoom || this.isFixedDetailZoom(this.activeZoom)) return;
+    const base = this.activeZoom.zoomDist ?? 0.30;
+    if (mode === 'full') {
+      this.zoomDistCurrent = this.activeZoom.zoomFullDist ?? Math.max(base * 1.35, 0.58);
+      this.zoomPanY = this.activeZoom.zoomFullOffsetY ?? 0;
+    } else {
+      this.zoomDistCurrent = this.getDetailZoomDist(this.activeZoom);
+      this.zoomPanY = 0;
+    }
+  }
+
+  private isTypingInInput(): boolean {
+    const el = document.activeElement;
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (el as HTMLElement).isContentEditable;
+  }
+
+  private onWindowBlur = (): void => {
+    this.keys = {};
+    this.draggingLook = false;
+    this.draggingValve = null;
+  };
+
+  private onFocusIn = (e: FocusEvent): void => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    const tag = target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+      this.keys = {};
+      this.draggingLook = false;
+      this.draggingValve = null;
+    }
+  };
+
+  private bindEvents(): void {
+    const canvas = this.renderer.domElement;
+
+    window.addEventListener('resize', this.onResize);
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onWindowBlur);
+    document.addEventListener('focusin', this.onFocusIn);
+    document.addEventListener('pointerlockchange', this.onPointerLockChange);
+    canvas.addEventListener('pointerdown', this.onPointerDown);
+    window.addEventListener('pointermove', this.onPointerMove);
+    window.addEventListener('pointerup', this.onPointerUp);
+    canvas.addEventListener('wheel', this.onWheel, { passive: false });
+    canvas.addEventListener('gesturestart', this.onGestureBlock, { passive: false });
+    canvas.addEventListener('gesturechange', this.onGestureBlock, { passive: false });
+    canvas.addEventListener('webglcontextlost', this.onContextLost);
+  }
+
+  private unbindEvents(): void {
+    const canvas = this.renderer?.domElement;
+    window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('blur', this.onWindowBlur);
+    document.removeEventListener('focusin', this.onFocusIn);
+    document.removeEventListener('pointerlockchange', this.onPointerLockChange);
+    if (canvas) {
+      canvas.removeEventListener('pointerdown', this.onPointerDown);
+      canvas.removeEventListener('wheel', this.onWheel);
+      canvas.removeEventListener('gesturestart', this.onGestureBlock);
+      canvas.removeEventListener('gesturechange', this.onGestureBlock);
+      canvas.removeEventListener('webglcontextlost', this.onContextLost);
+    }
+    window.removeEventListener('pointermove', this.onPointerMove);
+    window.removeEventListener('pointerup', this.onPointerUp);
+  }
+
+  private onGestureBlock = (e: Event): void => {
+    if (this.isFixedDetailZoom(this.activeZoom)) {
+      e.preventDefault();
+    }
+  };
+
+  private onContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.callbacks.onWebGLError?.('El contexto WebGL se interrumpió. Recarga para continuar.');
+  };
+
+  private onResize = (): void => {
+    if (!this.renderer || !this.camera) return;
+    const w = Math.max(1, this.container.clientWidth);
+    const h = Math.max(1, this.container.clientHeight);
+    this.camera.aspect = w / h;
+    this.applyCameraProjectionOffset();
+    this.renderer.setSize(w, h);
+  };
+
+  private onPointerLockChange = (): void => {
+    this.pointerLocked = document.pointerLockElement === this.renderer?.domElement;
+    this.callbacks.onPointerLockChange(this.pointerLocked);
+    if (this.pointerLocked) {
+      this.pointerNdc.set(0, 0);
+      this.pointerScreen.set(window.innerWidth / 2, window.innerHeight / 2);
+    }
+    this.performRaycast(true);
+  };
+
+  private onKeyDown = (e: KeyboardEvent): void => {
+    if (this.isFixedDetailZoom(this.activeZoom) && (e.ctrlKey || e.metaKey)) {
+      if (e.key === '+' || e.key === '=' || e.key === '-' || e.key === '_' || e.key === '0') {
+        e.preventDefault();
+        return;
+      }
+    }
+    if (this.paused || this.inspectionOpen || this.isTypingInInput()) return;
+    if (this.clipboardOpen && !this.activeZoom) return;
+    this.keys[e.code] = true;
+  };
+
+  private onKeyUp = (e: KeyboardEvent): void => {
+    this.keys[e.code] = false;
+  };
+
+  private onPointerDown = (e: PointerEvent): void => {
+    if (this.paused || this.inspectionOpen) return;
+    this.audio.unlock();
+
+    if (e.button !== 0) return;
+
+    // If zoomed in: when loupe is active, only clicking OUTSIDE the instrument (and not dragging loupe) exits zoom
+    if (this.activeZoom) {
+      if (this.loupeDragging) return;
+      if (this.loupeActive) {
+        this.updatePointerCoords(e);
+        this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+        this.raycaster.far = INTERACT_DISTANCE;
+        const hits = this.raycaster.intersectObject(this.activeZoom.collider, false);
+        if (hits.length > 0) {
+          return;
+        }
+      }
+      this.exitZoom();
+      return;
+    }
+
+    if (this.clipboardOpen) return;
+
+    this.pointerDownPos.set(e.clientX, e.clientY);
+    this.lastPointerPos.set(e.clientX, e.clientY);
+    this.pointerMovedDist = 0;
+
+    // Update immediate raycast so hovering + clicking is responsive
+    this.updatePointerCoords(e);
+    this.performRaycast(true);
+
+    // If aiming directly at an operable valve, distinguish short click (open detail view) from drag (adjust in 3D)
+    if (
+      this.hovered &&
+      (this.hovered.kind === 'discharge_valve' ||
+        this.hovered.kind === 'feed_valve' ||
+        this.hovered.kind === 'drain_valve')
+    ) {
+      this.draggingValve = this.hovered;
+      this.valveDragDist = 0;
+      this.valveDidDrag = false;
+      return;
+    }
+
+    // If already pointer-locked, left click immediately interacts with the aimed target
+    if (this.pointerLocked && this.hovered) {
+      this.activateInteractable(this.hovered);
+      return;
+    }
+
+    // Otherwise start drag-to-look (seamless fallback when Pointer Lock isn't used/available)
+    if (!this.pointerLocked) {
+      this.draggingLook = true;
+    }
+  };
+
+  private onPointerMove = (e: PointerEvent): void => {
+    if (this.paused) return;
+
+    if (this.draggingValve) {
+      const dx = this.pointerLocked ? e.movementX : e.clientX - this.lastPointerPos.x;
+      const dy = this.pointerLocked ? e.movementY : e.clientY - this.lastPointerPos.y;
+      this.lastPointerPos.set(e.clientX, e.clientY);
+      this.valveDragDist += Math.hypot(dx, dy);
+
+      if (this.draggingValve.kind === 'drain_valve') {
+        if (!this.valveDidDrag && this.valveDragDist >= 10) {
+          this.valveDidDrag = true;
+          const nowOpen = this.engine.toggleDrainValve();
+          this.audio.playDrainToggle(nowOpen);
+          this.callbacks.onDrainToggled?.(nowOpen);
+          this.performRaycast(true);
+        }
+        return;
+      }
+
+      if (this.valveDragDist >= 6) {
+        this.valveDidDrag = true;
+        const delta = (dx - dy * 0.5) * 0.0022;
+        this.adjustValve(this.draggingValve.kind, delta);
+      }
+      return;
+    }
+
+    if (this.pointerLocked && !this.activeZoom && !this.clipboardOpen) {
+      const sensitivity = 0.0021;
+      this.yaw -= e.movementX * sensitivity;
+      this.pitch = THREE.MathUtils.clamp(
+        this.pitch - e.movementY * sensitivity,
+        -Math.PI * 0.42,
+        Math.PI * 0.42,
+      );
+      this.pointerNdc.set(0, 0);
+      this.pointerScreen.set(window.innerWidth / 2, window.innerHeight / 2);
+      this.performRaycast(false);
+      return;
+    }
+
+    if (this.draggingLook && !this.activeZoom && !this.clipboardOpen) {
+      const dx = e.clientX - this.lastPointerPos.x;
+      const dy = e.clientY - this.lastPointerPos.y;
+      this.lastPointerPos.set(e.clientX, e.clientY);
+      this.pointerMovedDist += Math.hypot(dx, dy);
+
+      const sensitivity = 0.0036;
+      this.yaw -= dx * sensitivity;
+      this.pitch = THREE.MathUtils.clamp(
+        this.pitch - dy * sensitivity,
+        -Math.PI * 0.42,
+        Math.PI * 0.42,
+      );
+      return;
+    }
+
+    if (!this.activeZoom && !this.clipboardOpen) {
+      this.updatePointerCoords(e);
+      this.performRaycast(false);
+    }
+  };
+
+  private onPointerUp = (e: PointerEvent): void => {
+    if (this.draggingValve) {
+      const targetValve = this.draggingValve;
+      const didDrag = this.valveDidDrag;
+      this.draggingValve = null;
+      this.valveDidDrag = false;
+      this.valveDragDist = 0;
+
+      // Short click without dragging opens the dedicated valve detail split view
+      if (!didDrag) {
+        this.openValveInspection(targetValve);
+      }
+      return;
+    }
+
+    if (this.draggingLook) {
+      this.draggingLook = false;
+      // Treat minimal movement as a clean click
+      if (this.pointerMovedDist < 6) {
+        this.updatePointerCoords(e);
+        this.performRaycast(true);
+        if (this.hovered) {
+          this.activateInteractable(this.hovered);
+        } else {
+          // Clicking empty laboratory space gently tries Pointer Lock (silent fallback if sandbox blocks it)
+          try {
+            const p = this.renderer.domElement.requestPointerLock?.() as unknown as Promise<void> | undefined;
+            if (p && typeof p.catch === 'function') {
+              p.catch(() => {
+                // Click-drag fallback remains active automatically
+              });
+            }
+          } catch {
+            // Ignore sandbox restriction
+          }
+        }
+      }
+    }
+  };
+
+  private onWheel = (e: WheelEvent): void => {
+    if (this.paused || this.inspectionOpen) return;
+    this.audio.unlock();
+
+    // When zoomed into an instrument:
+    // - Plain wheel pans vertically along the scale (unchanged)
+    // - Shift + wheel with active loupe cycles loupe magnification (2.5× / 3× / 4×)
+    // - Shift/Ctrl + wheel without loupe adjusts camera zoom distance
+    if (this.activeZoom) {
+      e.preventDefault();
+      if (this.loupeActive && e.shiftKey && this.callbacks.onLoupeMagStep) {
+        this.callbacks.onLoupeMagStep(e.deltaY < 0 ? 1 : -1);
+      } else if (this.isFixedDetailZoom(this.activeZoom)) {
+        // Locked fixed-detail view for Venturi Hg manometer & piezometers:
+        // block pinch/ctrl zoom gestures and allow vertical scale panning only.
+        if (e.ctrlKey) return;
+        const nextPan = this.zoomPanY - Math.sign(e.deltaY) * 0.025;
+        if (
+          this.activeZoom.zoomMinWorldY !== undefined &&
+          this.activeZoom.zoomMaxWorldY !== undefined &&
+          this.activeZoom.zoomTarget
+        ) {
+          const baseTargetY = this.activeZoom.getDynamicZoomY
+            ? this.activeZoom.getDynamicZoomY()
+            : this.activeZoom.zoomTarget.y;
+          const minPan = this.activeZoom.zoomMinWorldY - baseTargetY;
+          const maxPan = this.activeZoom.zoomMaxWorldY - baseTargetY;
+          this.zoomPanY = THREE.MathUtils.clamp(nextPan, minPan, maxPan);
+        } else {
+          this.zoomPanY = THREE.MathUtils.clamp(nextPan, -0.35, 0.35);
+        }
+      } else if (e.ctrlKey || e.shiftKey) {
+        this.adjustZoomDistance(Math.sign(e.deltaY) * 0.075);
+      } else {
+        const nextPan = this.zoomPanY - Math.sign(e.deltaY) * 0.025;
+        if (
+          this.activeZoom.zoomMinWorldY !== undefined &&
+          this.activeZoom.zoomMaxWorldY !== undefined &&
+          this.activeZoom.zoomTarget
+        ) {
+          const baseTargetY = this.activeZoom.getDynamicZoomY
+            ? this.activeZoom.getDynamicZoomY()
+            : this.activeZoom.zoomTarget.y;
+          const minPan = this.activeZoom.zoomMinWorldY - baseTargetY;
+          const maxPan = this.activeZoom.zoomMaxWorldY - baseTargetY;
+          this.zoomPanY = THREE.MathUtils.clamp(nextPan, minPan, maxPan);
+        } else {
+          this.zoomPanY = THREE.MathUtils.clamp(nextPan, -0.35, 0.35);
+        }
+      }
+      return;
+    }
+
+    if (this.clipboardOpen || this.isTypingInInput()) return;
+
+    if (!this.pointerLocked) {
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      this.pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      this.pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      this.pointerScreen.set(e.clientX, e.clientY);
+    }
+
+    this.performRaycast(true);
+    if (
+      this.hovered &&
+      (this.hovered.kind === 'discharge_valve' || this.hovered.kind === 'feed_valve')
+    ) {
+      e.preventDefault();
+      const step = e.shiftKey ? 0.006 : 0.025;
+      const delta = -Math.sign(e.deltaY) * step;
+      this.adjustValve(this.hovered.kind, delta);
+    } else if (this.hovered && this.hovered.kind === 'drain_valve') {
+      e.preventDefault();
+      const wantOpen = e.deltaY < 0;
+      if (this.engine.drainValveOpen !== wantOpen) {
+        const nowOpen = this.engine.toggleDrainValve();
+        this.audio.playDrainToggle(nowOpen);
+        this.callbacks.onDrainToggled?.(nowOpen);
+        this.performRaycast(true);
+      }
+    }
+  };
+
+  private adjustValve(kind: InteractableKind, delta: number): void {
+    if (Math.abs(delta) < 1e-5) return;
+    const dir: 'open' | 'close' = delta > 0 ? 'open' : 'close';
+    if (kind === 'discharge_valve') {
+      const prev = this.engine.dischargeValve;
+      const next = THREE.MathUtils.clamp(prev + delta, 0, 1);
+      if (Math.abs(next - prev) > 1e-4) {
+        this.engine.setDischargeValve(next);
+        this.audio.playValveTurn(dir, next);
+        if ((next <= 1e-4 && prev > 1e-4) || (next >= 1 - 1e-4 && prev < 1 - 1e-4)) {
+          this.audio.playValveStopClack(next >= 0.5 ? 'open' : 'closed');
+        }
+      } else if ((prev <= 1e-4 && delta < 0) || (prev >= 1 - 1e-4 && delta > 0)) {
+        this.audio.playValveStopClack(prev >= 0.5 ? 'open' : 'closed');
+      }
+    } else if (kind === 'feed_valve') {
+      const prev = this.engine.feedValve;
+      const next = THREE.MathUtils.clamp(prev + delta, 0, 1);
+      if (Math.abs(next - prev) > 1e-4) {
+        this.engine.setFeedValve(next);
+        this.audio.playValveTurn(dir, next);
+        if ((next <= 1e-4 && prev > 1e-4) || (next >= 1 - 1e-4 && prev < 1 - 1e-4)) {
+          this.audio.playValveStopClack(next >= 0.5 ? 'open' : 'closed');
+        }
+      } else if ((prev <= 1e-4 && delta < 0) || (prev >= 1 - 1e-4 && delta > 0)) {
+        this.audio.playValveStopClack(prev >= 0.5 ? 'open' : 'closed');
+      }
+    }
+  }
+
+  private openValveInspection(item: InteractableHandle): void {
+    if (
+      item.kind !== 'discharge_valve' &&
+      item.kind !== 'feed_valve' &&
+      item.kind !== 'drain_valve' &&
+      item.kind !== 'gate_valve'
+    ) {
+      return;
+    }
+    this.clearHighlights();
+    this.hovered = null;
+    this.callbacks.onHoverChange(null);
+    if (document.pointerLockElement === this.renderer.domElement) {
+      document.exitPointerLock?.();
+    }
+    this.callbacks.onValveInspect?.({
+      id: item.id,
+      kind: item.kind,
+      label: item.label,
+    });
+  }
+
+  private activateInteractable(item: InteractableHandle): void {
+    if (
+      item.kind === 'discharge_valve' ||
+      item.kind === 'feed_valve' ||
+      item.kind === 'drain_valve' ||
+      item.kind === 'gate_valve'
+    ) {
+      this.openValveInspection(item);
+      return;
+    }
+
+    if (item.kind === 'hose' && item.hoseId) {
+      const res = this.engine.purgeHose(item.hoseId, 0.36);
+      const faultAfter = this.engine.bubbleFaults.find((f) => f.hoseId === item.hoseId);
+      const progress = faultAfter ? faultAfter.purgeProgress : 1;
+      this.rig.triggerHoseShake(item.hoseId, res.moved, res.cleared);
+      this.audio.playPurgeTap(res.moved, res.cleared, progress);
+      this.performRaycast(true);
+      return;
+    }
+
+    // Instrument close-up zoom
+    if (item.zoomTarget && item.zoomNormal) {
+      this.activeZoom = item;
+      this.returningFromZoom = false;
+      if (this.isFixedDetailZoom(item)) {
+        // Enter directly into fixed Detail framing for Venturi Hg manometer and piezometers P1–P12
+        this.zoomPanY = 0;
+        this.zoomDistCurrent = this.getDetailZoomDist(item);
+      } else {
+        this.zoomPanY = 0;
+        this.zoomDistCurrent = item.zoomDist ?? 0.30;
+      }
+      this.clearHighlights();
+      this.hovered = null;
+      this.callbacks.onHoverChange(null);
+
+      if (document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+
+      this.callbacks.onZoomChange({
+        id: item.id,
+        kind: item.kind,
+        label: item.label,
+        piezoIndex: item.piezoIndex,
+      });
+    }
+  }
+
+  private updatePointerCoords(e: PointerEvent): void {
+    if (this.pointerLocked) {
+      this.pointerNdc.set(0, 0);
+      this.pointerScreen.set(window.innerWidth / 2, window.innerHeight / 2);
+      return;
+    }
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    this.pointerScreen.set(e.clientX, e.clientY);
+  }
+
+  private resolveInteractable(obj: THREE.Object3D | null): InteractableHandle | null {
+    let curr: THREE.Object3D | null = obj;
+    while (curr) {
+      if (curr.userData?.interactable === true && typeof curr.userData.interactableId === 'string') {
+        return this.interactableById.get(curr.userData.interactableId) ?? null;
+      }
+      curr = curr.parent;
+    }
+    return null;
+  }
+
+  private clearHighlights(): void {
+    this.highlightedMeshes.forEach((origColor, mesh) => {
+      const mat = (Array.isArray(mesh.material) ? mesh.material[4] : mesh.material) as THREE.MeshStandardMaterial | undefined;
+      if (mat && mat.emissive) {
+        mat.emissive.copy(origColor);
+      }
+    });
+    this.highlightedMeshes.clear();
+  }
+
+  private applyHighlight(item: InteractableHandle, tintHex: number): void {
+    this.clearHighlights();
+    for (const mesh of item.highlightMeshes) {
+      const mat = (Array.isArray(mesh.material) ? mesh.material[4] : mesh.material) as THREE.MeshStandardMaterial | undefined;
+      if (mat && mat.emissive) {
+        this.highlightedMeshes.set(mesh, mat.emissive.clone());
+        mat.emissive.setHex(tintHex);
+      }
+    }
+  }
+
+  private performRaycast(force: boolean): void {
+    const now = performance.now();
+    if (!force && now - this.lastRaycastMs < 40) return;
+    this.lastRaycastMs = now;
+
+    if (this.activeZoom || this.clipboardOpen || this.paused || this.inspectionOpen) {
+      if (this.hovered) {
+        this.hovered = null;
+        this.lastHoverFaulty = false;
+        this.clearHighlights();
+        this.callbacks.onHoverChange(null);
+      }
+      return;
+    }
+
+    if (this.pointerLocked) {
+      this.pointerNdc.set(0, 0);
+      this.pointerScreen.set(window.innerWidth / 2, window.innerHeight / 2);
+    }
+
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+    this.raycaster.far = INTERACT_DISTANCE;
+
+    // Intersect scene hierarchy so non-interactable pipes, frame, tanks & walls block targets behind them
+    // and resolve child meshes (handwheels, threads, clamps, boards, hoses) via parent-chain userData.interactable
+    const hits = this.raycaster.intersectObjects(this.scene.children, true);
+
+    let found: InteractableHandle | null = null;
+    if (hits.length > 0 && hits[0].distance <= INTERACT_DISTANCE) {
+      found = this.resolveInteractable(hits[0].object);
+    }
+
+    const label = found?.label ?? '';
+    let hint = found?.actionHint ?? '';
+    let isFaultyHose = false;
+
+    if (found?.kind === 'hose' && found.hoseId) {
+      const fault = this.engine.getFaultForHose(found.hoseId);
+      if (fault) {
+        isFaultyHose = true;
+        hint = 'Burbuja atrapada — clic repetido para purgar';
+      } else {
+        hint = 'Sin aire visible — clic para golpear manguera';
+      }
+    } else if (found?.kind === 'drain_valve') {
+      hint = this.engine.drainValveOpen
+        ? 'Abierta (vaciando) — clic para detalle · arrastra o rueda para cerrar'
+        : 'Cerrada (aforando) — clic para detalle · arrastra o rueda para abrir';
+    }
+
+    const targetChanged = found !== this.hovered;
+    const visualChanged =
+      targetChanged ||
+      isFaultyHose !== this.lastHoverFaulty ||
+      this.pointerLocked !== this.lastHoverLocked ||
+      (!this.pointerLocked &&
+        found !== null &&
+        (Math.abs(this.pointerScreen.x - this.lastHoverScreenX) > 2 ||
+          Math.abs(this.pointerScreen.y - this.lastHoverScreenY) > 2));
+
+    if (targetChanged || (found && isFaultyHose !== this.lastHoverFaulty)) {
+      this.hovered = found;
+      if (found) {
+        this.applyHighlight(found, isFaultyHose ? 0x5c3610 : 0x1b3b5a);
+      } else {
+        this.clearHighlights();
+      }
+    }
+
+    if (visualChanged) {
+      this.lastHoverFaulty = isFaultyHose;
+      this.lastHoverLocked = this.pointerLocked;
+      this.lastHoverScreenX = this.pointerScreen.x;
+      this.lastHoverScreenY = this.pointerScreen.y;
+
+      if (found) {
+        this.callbacks.onHoverChange({
+          id: found.id,
+          kind: found.kind,
+          label,
+          hint,
+          isFaultyHose,
+          screenX: this.pointerScreen.x,
+          screenY: this.pointerScreen.y,
+          pointerLocked: this.pointerLocked,
+        });
+      } else {
+        this.callbacks.onHoverChange(null);
+      }
+    }
+  }
+
+  private updateMovement(dt: number): void {
+    if (this.paused || this.activeZoom || this.clipboardOpen || this.inspectionOpen) return;
+
+    const forwardInput =
+      (this.keys['KeyW'] || this.keys['ArrowUp'] ? 1 : 0) -
+      (this.keys['KeyS'] || this.keys['ArrowDown'] ? 1 : 0);
+    const strafeInput =
+      (this.keys['KeyD'] || this.keys['ArrowRight'] ? 1 : 0) -
+      (this.keys['KeyA'] || this.keys['ArrowLeft'] ? 1 : 0);
+
+    if (forwardInput === 0 && strafeInput === 0) return;
+
+    const speed = this.keys['ShiftLeft'] || this.keys['ShiftRight'] ? 2.55 : 1.75;
+    this.moveForward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
+    this.moveRight.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
+
+    this.moveDelta
+      .set(0, 0, 0)
+      .addScaledVector(this.moveForward, forwardInput)
+      .addScaledVector(this.moveRight, strafeInput);
+
+    if (this.moveDelta.lengthSq() > 0) {
+      this.moveDelta.normalize().multiplyScalar(speed * dt);
+    }
+
+    // Separate X and Z collision resolution for smooth sliding along the hydraulic bench
+    this.nextPos.copy(this.playerPos);
+    this.nextPos.x = THREE.MathUtils.clamp(
+      this.playerPos.x + this.moveDelta.x,
+      this.roomBounds.minX,
+      this.roomBounds.maxX,
+    );
+    if (!this.collidesWithRig(this.nextPos)) {
+      this.playerPos.x = this.nextPos.x;
+    }
+
+    this.nextPos.copy(this.playerPos);
+    this.nextPos.z = THREE.MathUtils.clamp(
+      this.playerPos.z + this.moveDelta.z,
+      this.roomBounds.minZ,
+      this.roomBounds.maxZ,
+    );
+    if (!this.collidesWithRig(this.nextPos)) {
+      this.playerPos.z = this.nextPos.z;
+    }
+    this.playerPos.y = this.eyeHeight;
+  }
+
+  private collidesWithRig(pos: THREE.Vector3): boolean {
+    const pad = 0.28;
+    for (const box of this.rig.colliderBoxes) {
+      if (
+        pos.x >= box.min.x - pad &&
+        pos.x <= box.max.x + pad &&
+        pos.z >= box.min.z - pad &&
+        pos.z <= box.max.z + pad
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private applyCameraProjectionOffset(): void {
+    const w = Math.max(1, this.container.clientWidth);
+    const h = Math.max(1, this.container.clientHeight);
+    if (this.zoomViewOffsetFrac > 0.002) {
+      // Shift view offset right so the targeted 3D instrument appears neatly centered on the LEFT half
+      // while the physical clipboard occupies the RIGHT half!
+      this.camera.setViewOffset(w, h, Math.round(w * this.zoomViewOffsetFrac), 0, w, h);
+    } else {
+      this.camera.clearViewOffset();
+    }
+    this.camera.fov = this.currentFov;
+    this.camera.updateProjectionMatrix();
+  }
+
+  private isDescendantOf(obj: THREE.Object3D, ancestor: THREE.Object3D | null): boolean {
+    if (!ancestor) return false;
+    let curr: THREE.Object3D | null = obj;
+    while (curr) {
+      if (curr === ancestor) return true;
+      curr = curr.parent;
+    }
+    return false;
+  }
+
+  private computeSafeTelephotoDist(
+    item: InteractableHandle,
+    targetPos: THREE.Vector3,
+    normal: THREE.Vector3,
+    refDist: number,
+  ): number {
+    const desiredDist = refDist * ZOOM_TELE_DIST_SCALE;
+
+    // 1. Analytical clearance from laboratory walls (room interior: x in [-4.5, 5.3], z in [-2.6, 4.2])
+    let safeDist = desiredDist;
+    if (Math.abs(normal.x) > 1e-4) {
+      const wallX = normal.x > 0 ? 5.10 : -4.30;
+      const wallDistX = (wallX - targetPos.x) / normal.x;
+      if (wallDistX > 0.12) safeDist = Math.min(safeDist, wallDistX);
+    }
+    if (Math.abs(normal.z) > 1e-4) {
+      const wallZ = normal.z > 0 ? 4.00 : -2.40;
+      const wallDistZ = (wallZ - targetPos.z) / normal.z;
+      if (wallDistZ > 0.12) safeDist = Math.min(safeDist, wallDistZ);
+    }
+
+    // 2. Raycast along +normal from just in front of the scale to catch intermediate opaque obstacles
+    //    (structural frame posts, perpendicular pipes, tanks, or opposing piezometer boards)
+    const rayStartOffset = 0.048;
+    this.tmpObstacleOrigin.copy(targetPos).addScaledVector(normal, rayStartOffset);
+    this.obstacleRaycaster.set(this.tmpObstacleOrigin, normal);
+    this.obstacleRaycaster.near = 0.005;
+    this.obstacleRaycaster.far = safeDist + 0.12;
+
+    const instrumentRoot = item.collider.parent ?? item.collider;
+    const hits = this.obstacleRaycaster.intersectObjects(this.scene.children, true);
+    for (let i = 0; i < hits.length; i++) {
+      const hit = hits[i];
+      if (this.isDescendantOf(hit.object, instrumentRoot)) continue;
+      const mesh = hit.object as THREE.Mesh;
+      if (!mesh.isMesh) continue;
+      const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+      if (!mat || !mat.visible || mat.transparent) continue;
+
+      const maxBeforeObstacle = rayStartOffset + hit.distance - 0.12;
+      if (maxBeforeObstacle > 0.14) {
+        safeDist = Math.min(safeDist, maxBeforeObstacle);
+      }
+      break;
+    }
+
+    return Math.max(0.14, safeDist);
+  }
+
+  private updateCamera(dt: number): void {
+    if (this.activeZoom && this.activeZoom.zoomTarget && this.activeZoom.zoomNormal) {
+      const targetY = this.activeZoom.getDynamicZoomY
+        ? this.activeZoom.getDynamicZoomY()
+        : this.activeZoom.zoomTarget.y;
+
+      this.tmpTargetPos.set(
+        this.activeZoom.zoomTarget.x,
+        targetY + this.zoomPanY,
+        this.activeZoom.zoomTarget.z,
+      );
+
+      const refDist = this.zoomDistCurrent;
+      const normal = this.activeZoom.zoomNormal;
+      if (
+        this.cachedObstacleItem !== this.activeZoom ||
+        Math.abs(refDist - this.cachedObstacleRefDist) > 0.002 ||
+        Math.abs(this.tmpTargetPos.y - this.cachedObstacleTargetY) > 0.004
+      ) {
+        this.cachedObstacleItem = this.activeZoom;
+        this.cachedObstacleRefDist = refDist;
+        this.cachedObstacleTargetY = this.tmpTargetPos.y;
+        this.cachedObstacleSafeDist = this.computeSafeTelephotoDist(
+          this.activeZoom,
+          this.tmpTargetPos,
+          normal,
+          refDist,
+        );
+      }
+
+      const safeDist = this.cachedObstacleSafeDist;
+      // Preserve identical framed height even if an obstacle shortens the telephoto pullback distance
+      const targetFov = THREE.MathUtils.clamp(
+        THREE.MathUtils.radToDeg(2 * Math.atan((refDist / safeDist) * ZOOM_REF_HALF_TAN)),
+        ZOOM_TELE_FOV_DEG,
+        46,
+      );
+
+      this.tmpCamGoal
+        .copy(this.tmpTargetPos)
+        .addScaledVector(normal, safeDist);
+      // Enforce minimum height above floor so 0 cm AFORO readings never graze or clip the floor
+      this.tmpCamGoal.y = Math.max(0.10, this.tmpCamGoal.y);
+
+      // Smooth damped low-parallax telephoto front dolly
+      const k = 9.0;
+      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, this.tmpCamGoal.x, k, dt);
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, this.tmpCamGoal.y, k, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, this.tmpCamGoal.z, k, dt);
+
+      this.tmpLookMat.lookAt(this.camera.position, this.tmpTargetPos, this.upVec);
+      this.tmpGoalQuat.setFromRotationMatrix(this.tmpLookMat);
+      this.camera.quaternion.slerp(this.tmpGoalQuat, 1 - Math.exp(-k * dt));
+
+      this.currentFov = THREE.MathUtils.damp(this.currentFov, targetFov, k, dt);
+      const cw = Math.max(1, this.container.clientWidth);
+      const clipOccW = Math.min(540, cw * 0.48) + 16;
+      const targetOffsetFrac = THREE.MathUtils.clamp(clipOccW / (2 * cw), 0.16, 0.26);
+      this.zoomViewOffsetFrac = THREE.MathUtils.damp(this.zoomViewOffsetFrac, targetOffsetFrac, k, dt);
+      this.applyCameraProjectionOffset();
+    } else if (this.returningFromZoom) {
+      const k = 10.0;
+      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, this.playerPos.x, k, dt);
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, this.playerPos.y, k, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, this.playerPos.z, k, dt);
+
+      this.tmpEuler.set(this.pitch, this.yaw, 0, 'YXZ');
+      this.tmpGoalQuat.setFromEuler(this.tmpEuler);
+      this.camera.quaternion.slerp(this.tmpGoalQuat, 1 - Math.exp(-k * dt));
+
+      this.currentFov = THREE.MathUtils.damp(this.currentFov, 58, k, dt);
+      this.zoomViewOffsetFrac = THREE.MathUtils.damp(this.zoomViewOffsetFrac, 0, k, dt);
+      this.applyCameraProjectionOffset();
+
+      if (
+        this.camera.position.distanceToSquared(this.playerPos) < 0.0004 &&
+        Math.abs(this.currentFov - 58) < 0.25
+      ) {
+        this.returningFromZoom = false;
+        this.camera.position.copy(this.playerPos);
+        this.currentFov = 58;
+        this.zoomViewOffsetFrac = 0;
+        this.applyCameraProjectionOffset();
+      }
+    } else {
+      this.camera.position.copy(this.playerPos);
+      this.tmpEuler.set(this.pitch, this.yaw, 0, 'YXZ');
+      this.camera.quaternion.setFromEuler(this.tmpEuler);
+    }
+  }
+
+  private afterDraw(cb: () => void): void {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    const sync = gl.fenceSync?.(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    const poll = () => {
+      if (this.destroyed) {
+        if (sync) gl.deleteSync(sync);
+        return;
+      }
+      const state = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
+      if (state === gl.UNSIGNALED) {
+        this.frameId = window.setTimeout(poll, 5);
+      } else {
+        if (sync) gl.deleteSync(sync);
+        this.frameId = window.setTimeout(cb, 80);
+      }
+    };
+    this.frameId = window.setTimeout(poll, 5);
+  }
+
+  private ensureLoupeRenderTarget(): THREE.WebGLRenderTarget | null {
+    if (!this.renderer || !this.loupeCompositeMat) return null;
+    const dpr = this.renderer.getPixelRatio();
+    const desiredSize = Math.min(768, Math.max(128, Math.round(this.loupeDiameterPx * dpr)));
+    if (this.loupeRT && this.loupeRTSize === desiredSize) {
+      return this.loupeRT;
+    }
+    if (this.loupeRT) {
+      this.loupeRT.dispose();
+    }
+    const useHalfFloat =
+      !this.isSoftwareGl &&
+      this.renderer.extensions.has('EXT_color_buffer_float') &&
+      Boolean(this.renderer.extensions.get('EXT_color_buffer_float'));
+    const maxSamples = this.isSoftwareGl ? 0 : Math.min(4, this.renderer.capabilities.maxSamples || 0);
+    this.loupeRT = new THREE.WebGLRenderTarget(desiredSize, desiredSize, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      type: useHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType,
+      samples: maxSamples,
+    });
+    this.loupeRTSize = desiredSize;
+    this.loupeCompositeMat.map = this.loupeRT.texture;
+    this.loupeCompositeMat.needsUpdate = true;
+    return this.loupeRT;
+  }
+
+  /**
+   * Real second-pass optical magnifier: renders the scene perpendicularly to the instrument's
+   * scale plane via an OrthographicCamera into a full-DPR WebGLRenderTarget (zero CSS scaling blur,
+   * zero parallax), then composites a circular lens over the active viewport using setViewport/setScissor.
+   */
+  private renderOpticalLoupe(): void {
+    if (!this.loupeActive || !this.activeZoom || !this.activeZoom.zoomTarget || !this.activeZoom.zoomNormal) {
+      return;
+    }
+    const rt = this.ensureLoupeRenderTarget();
+    if (!rt) return;
+
+    const cw = Math.max(1, this.container.clientWidth);
+    const ch = Math.max(1, this.container.clientHeight);
+    const normal = this.activeZoom.zoomNormal;
+
+    // Intersect screen cursor ray (respecting camera viewOffset) with the instrument scale plane
+    this.tmpLoupePlane.setFromNormalAndCoplanarPoint(normal, this.activeZoom.zoomTarget);
+    this.tmpLoupeNdc.set(
+      (this.loupeScreenX / cw) * 2 - 1,
+      -(this.loupeScreenY / ch) * 2 + 1,
+    );
+    this.raycaster.setFromCamera(this.tmpLoupeNdc, this.camera);
+    const hit = this.raycaster.ray.intersectPlane(this.tmpLoupePlane, this.tmpLoupeHit);
+    if (!hit) return;
+
+    // Exact orthographic frustum matching requested optical magnification (e.g. 2.5× / 3× / 4×)
+    const depth = Math.max(0.08, this.tmpCamOffset.subVectors(this.camera.position, this.tmpLoupeHit).dot(normal));
+    const visibleWorldH = 2 * depth * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
+    const metersPerCssPx = visibleWorldH / ch;
+    const orthoHalfM = Math.max(0.004, (this.loupeDiameterPx * metersPerCssPx) / (2 * this.loupeMag));
+
+    this.loupeCamera.left = -orthoHalfM;
+    this.loupeCamera.right = orthoHalfM;
+    this.loupeCamera.top = orthoHalfM;
+    this.loupeCamera.bottom = -orthoHalfM;
+    this.loupeCamera.near = 0.05;
+    this.loupeCamera.far = 3.0;
+    this.loupeCamera.updateProjectionMatrix();
+
+    this.loupeCamera.position.copy(this.tmpLoupeHit).addScaledVector(normal, 0.55);
+    this.loupeCamera.up.copy(this.upVec);
+    this.loupeCamera.lookAt(this.tmpLoupeHit);
+    this.loupeCamera.updateMatrixWorld();
+
+    // Pass 1: Render perpendicular high-DPR optical magnification into offscreen RT
+    this.renderer.setRenderTarget(rt);
+    this.renderer.clear();
+    this.renderer.render(this.scene, this.loupeCamera);
+    this.renderer.setRenderTarget(null);
+
+    // Pass 2: Composite crisp hardware-antialiased circular lens strictly inside setViewport/setScissor
+    const d = this.loupeDiameterPx;
+    const r = d * 0.5;
+    const vx = this.loupeScreenX - r;
+    const vy = ch - this.loupeScreenY - r;
+
+    const sx = Math.max(0, Math.floor(vx));
+    const sy = Math.max(0, Math.floor(vy));
+    const sx2 = Math.min(cw, Math.ceil(vx + d));
+    const sy2 = Math.min(ch, Math.ceil(vy + d));
+    const sw = sx2 - sx;
+    const sh = sy2 - sy;
+
+    if (sw > 0 && sh > 0) {
+      const prevAutoClear = this.renderer.autoClear;
+      this.renderer.autoClear = false;
+      this.renderer.setViewport(vx, vy, d, d);
+      this.renderer.setScissor(sx, sy, sw, sh);
+      this.renderer.setScissorTest(true);
+      this.renderer.render(this.loupeCompositeScene, this.loupeCompositeCam);
+      this.renderer.setScissorTest(false);
+      this.renderer.setViewport(0, 0, cw, ch);
+      this.renderer.autoClear = prevAutoClear;
+    }
+  }
+
+  private tick = (now?: number): void => {
+    if (this.destroyed) return;
+    const tNow = now ?? performance.now();
+    const dt = Math.min(0.05, Math.max(0.001, (tNow - this.lastTimestamp) / 1000));
+    this.lastTimestamp = tNow;
+
+    if (!this.paused) {
+      this.elapsedSec += dt;
+      this.engine.step(dt);
+      this.updateMovement(dt);
+      this.updateCamera(dt);
+
+      if (!this.activeZoom && !this.clipboardOpen && !this.inspectionOpen && !this.draggingValve && !this.draggingLook) {
+        this.performRaycast(false);
+      }
+
+      const snap = this.engine.getSnapshot();
+      this.rig.updateFromSnapshot(snap, dt, this.elapsedSec);
+
+      // Spatial & flow-driven procedural Web Audio update
+      const distToTank = this.camera.position.distanceTo(this.rig.dischargeTankWorldPos);
+      const nearestFaultDist = this.rig.getNearestFaultDistance(this.camera.position, snap);
+      this.audio.update({
+        flowRateM3s: snap.flowRateFilteredM3s,
+        dischargeFillRatio: snap.dischargeTankLevelM / Math.max(0.1, snap.dischargeTankHeightM),
+        distToTankM: distToTank,
+        nearestFaultDistM: nearestFaultDist,
+        tankDriftM: snap.feedTankDriftM,
+      });
+    }
+
+    this.renderer.render(this.scene, this.camera);
+    this.renderOpticalLoupe();
+
+    if (this.isSoftwareGl) {
+      this.afterDraw(() => this.tick());
+    } else {
+      this.frameId = requestAnimationFrame(this.tick);
+    }
+  };
+
+  public dispose(): void {
+    this.destroyed = true;
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.frameId);
+    this.unbindEvents();
+    this.clearHighlights();
+    if (document.pointerLockElement === this.renderer?.domElement) {
+      document.exitPointerLock?.();
+    }
+    this.loupeRT?.dispose();
+    this.loupeCompositeGeo?.dispose();
+    this.loupeCompositeMat?.dispose();
+    this.rig?.dispose();
+    this.envRT?.dispose();
+    if (this.renderer) {
+      this.renderer.dispose();
+      if (this.renderer.domElement.parentNode === this.container) {
+        this.container.removeChild(this.renderer.domElement);
+      }
+    }
+  }
+}

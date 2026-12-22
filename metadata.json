@@ -1,0 +1,6 @@
+{
+  "name": "IQO071 — Práctica 1: Pérdidas por Fricción",
+  "description": "Simulador 3D en primera persona de operaciones unitarias (UNMSM) para pérdidas por fricción en tuberías y accesorios con motor hidráulico en SI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
