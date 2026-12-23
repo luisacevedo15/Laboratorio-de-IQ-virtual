@@ -1,12 +1,21 @@
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
+import { lightLab, LAB_BOUNDS, applyLabMaps, loadLabMaps, labEnvironmentFile, type LabLightingMode } from './labLighting';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { LabAudioEngine } from '../sim/audio';
 import { HoseId, SimConfig } from '../sim/config';
 import { HydraulicEngine } from '../sim/engine';
-import { buildLabAndRig, InteractableHandle, InteractableKind, RigBuildResult } from './buildRig';
+import { buildLabAndRig, disposeBench, InteractableHandle, InteractableKind, RigBuildResult } from './buildRig';
+import { PiezoFocusPass } from './PiezoFocusPass';
+import { prepareBenchDetail } from './benchDetail';
 
 /** Maximum first-person interaction & reticle focus reach (m) */
 export const INTERACT_DISTANCE = 3.2;
+const LOOK_DRAG_THRESHOLD_PX = 6;
+const MAX_LOOK_PITCH = Math.PI * 0.42;
+const LOCK_SETTLE_MS = 100;
+const LOCK_LOOK_SENSITIVITY = 0.0015;
+const MAX_LOCK_TURN_PER_SEC = 2.6;
 
 /** Verified previous close-up FOV (40°) and low-parallax telephoto reading FOV (22°) */
 const ZOOM_REF_FOV_DEG = 40;
@@ -39,6 +48,11 @@ export interface ValveInspectionInfo {
   id: string;
   kind: ValveKind;
   label: string;
+  model: THREE.Object3D;
+  bench: THREE.Group;
+  room: THREE.Group;
+  panorama: THREE.DataTexture;
+  lightingMode: LabLightingMode;
 }
 
 export interface LabSceneCallbacks {
@@ -49,6 +63,7 @@ export interface LabSceneCallbacks {
   onDrainToggled?: (open: boolean) => void;
   onLoupeMagStep?: (dir: 1 | -1) => void;
   onWebGLError?: (msg: string) => void;
+  onReady?: () => void;
 }
 
 function detectSoftwareGl(): boolean {
@@ -77,7 +92,12 @@ export class LabSceneController {
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
   private rig!: RigBuildResult;
+  private benchDetail?: Awaited<ReturnType<typeof prepareBenchDetail>>;
   private envRT: THREE.WebGLRenderTarget | null = null;
+  private piezoFocusPass: PiezoFocusPass | null = null;
+  private bench: THREE.Group | null = null;
+  private room: THREE.Group | null = null;
+  private panorama: THREE.DataTexture | null = null;
 
   // Animation loop state
   private frameId = 0;
@@ -90,23 +110,30 @@ export class LabSceneController {
 
   // First-person player state (eye height 1.65 m, centered to frame wall bench, tanks & perpendicular right wing)
   private readonly eyeHeight = 1.65;
-  private playerPos = new THREE.Vector3(-0.18, 1.65, 2.58);
-  private yaw = 0.0;
-  private pitch = 0.01;
+  private playerPos = new THREE.Vector3(-3.53, 1.65, 5.45);
+  private yaw = 0;
+  private pitch = 0.078;
   private keys: Record<string, boolean> = {};
 
   // Mouse look & valve drag state
   private pointerLocked = false;
+  private freeLookPosition: { x: number; y: number } | null = null;
+  private ignoreLockedMotionUntil = 0;
+  private readonly lockedLookDelta = new THREE.Vector2();
   private draggingLook = false;
+  private dragPointerId: number | null = null;
   private draggingValve: InteractableHandle | null = null;
   private valveDragDist = 0;
   private valveDidDrag = false;
-  private pointerDownPos = new THREE.Vector2();
   private lastPointerPos = new THREE.Vector2();
   private pointerMovedDist = 0;
   private pointerNdc = new THREE.Vector2(0, 0);
   private pointerScreen = new THREE.Vector2(0, 0);
   private lastRaycastMs = 0;
+  private readonly lastRaycastPosition = new THREE.Vector3();
+  private readonly lastRaycastRotation = new THREE.Quaternion();
+  private readonly lastRaycastPointer = new THREE.Vector2();
+  private readonly lastRaycastProjection = new THREE.Matrix4();
 
   // Hover & highlight state
   private interactableById: Map<string, InteractableHandle> = new Map();
@@ -130,9 +157,9 @@ export class LabSceneController {
   private loupeDragging = false;
   private loupeScreenX = 0;
   private loupeScreenY = 0;
-  private loupeMag = 3.0;
-  private loupeDiameterPx = 232;
-  private loupeCamera = new THREE.OrthographicCamera(-0.025, 0.025, 0.025, -0.025, 0.05, 3.0);
+  private loupeMag = 2.5;
+  private loupeDiameterPx = 0;
+  private loupeCamera = new THREE.PerspectiveCamera();
   private loupeRT: THREE.WebGLRenderTarget | null = null;
   private loupeRTSize = 0;
   private loupeCompositeScene = new THREE.Scene();
@@ -167,10 +194,10 @@ export class LabSceneController {
 
   // Room walking bounds
   private readonly roomBounds = {
-    minX: -3.95,
-    maxX: 4.55,
-    minZ: -2.15,
-    maxZ: 3.75,
+    minX: LAB_BOUNDS.minX + 0.35,
+    maxX: LAB_BOUNDS.maxX - 0.35,
+    minZ: LAB_BOUNDS.minZ + 0.35,
+    maxZ: LAB_BOUNDS.maxZ - 0.35,
   };
 
   constructor(
@@ -179,26 +206,74 @@ export class LabSceneController {
     engine: HydraulicEngine,
     audio: LabAudioEngine,
     callbacks: LabSceneCallbacks,
+    private readonly lightingMode: LabLightingMode,
   ) {
     this.container = container;
     this.engine = engine;
     this.audio = audio;
     this.callbacks = callbacks;
-    this.isSoftwareGl = detectSoftwareGl();
+    this.isSoftwareGl = false;
+    void this.load(config);
+  }
 
+  private async load(config: SimConfig): Promise<void> {
+    const root = import.meta.env.BASE_URL;
+    const loader = new GLTFLoader();
+    const [bench, room, hdr, maps] = await Promise.allSettled([
+      loader.loadAsync(root + 'banco_p1.glb'),
+      loader.loadAsync(root + 'entorno_lab_iqo071.glb'),
+      new HDRLoader().loadAsync(root + labEnvironmentFile(this.lightingMode)),
+      loadLabMaps(root, this.lightingMode),
+    ]);
+    if (this.destroyed || bench.status === 'rejected' || room.status === 'rejected' ||
+        hdr.status === 'rejected' || maps.status === 'rejected') {
+      if (maps.status === 'fulfilled') Object.values(maps.value).forEach(tex => tex.dispose());
+      if (bench.status === 'fulfilled') disposeBench(bench.value.scene);
+      if (room.status === 'fulfilled') disposeBench(room.value.scene);
+      if (hdr.status === 'fulfilled') hdr.value.dispose();
+      if (!this.destroyed) {
+        console.error('Recursos del laboratorio', [bench, room, hdr, maps].filter(r => r.status === 'rejected'));
+        this.callbacks.onWebGLError?.('No se pudo cargar el banco, la sala o su iluminación.');
+      }
+      return;
+    }
+    this.bench = bench.value.scene;
+    this.room = room.value.scene;
+    this.panorama = hdr.value;
     try {
-      this.initThree(config);
+      this.isSoftwareGl = detectSoftwareGl();
+      this.initThree(config, this.bench, this.room, this.panorama, maps.value);
+      const detail = await prepareBenchDetail(this.bench);
+      if (this.destroyed) {
+        detail.dispose();
+        return;
+      }
+      this.benchDetail = detail;
+      if (!this.isSoftwareGl) {
+        // Prepare shaders and upload the new atlases before the first interactive frame.
+        await this.renderer.compileAsync(this.scene, this.camera);
+        for (const texture of Object.values(maps.value)) {
+          if (this.destroyed) return;
+          this.renderer.initTexture(texture);
+          await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+        }
+        if (this.destroyed) return;
+      }
       this.bindEvents();
+      this.onResize();
       this.lastTimestamp = performance.now();
       this.tick(this.lastTimestamp);
+      this.callbacks.onReady?.();
     } catch (err) {
+      this.dispose();
       this.callbacks.onWebGLError?.(
         err instanceof Error ? err.message : 'No se pudo inicializar WebGL en este navegador.',
       );
     }
   }
 
-  private initThree(config: SimConfig): void {
+  private initThree(config: SimConfig, bench: THREE.Group, room: THREE.Group, panorama: THREE.DataTexture,
+    maps: Awaited<ReturnType<typeof loadLabMaps>>): void {
     const width = Math.max(1, this.container.clientWidth);
     const height = Math.max(1, this.container.clientHeight);
 
@@ -209,10 +284,6 @@ export class LabSceneController {
     renderer.setSize(width, height);
     renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 0.96;
-    renderer.shadowMap.enabled = !this.isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer = renderer;
 
     renderer.domElement.style.display = 'block';
@@ -226,52 +297,22 @@ export class LabSceneController {
     scene.fog = new THREE.FogExp2(0xb8bcb8, 0.016);
     this.scene = scene;
 
-    // Mandatory studio environment reflection map (RoomEnvironment) for realistic metallic Hg, brass, steel & glass
-    const pmrem = new THREE.PMREMGenerator(renderer);
-    const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04);
-    this.envRT = envTex;
-    scene.environment = envTex.texture;
-    pmrem.dispose();
+    this.envRT = lightLab(renderer, scene, panorama, this.lightingMode);
 
     // Camera
     const camera = new THREE.PerspectiveCamera(58, width / height, 0.04, 45);
+    // Keep the tank inside the left edge on narrow screens.
+    const halfWidth = Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * camera.aspect);
+    this.yaw = -Math.min(.91, .21 + halfWidth);
     camera.position.copy(this.playerPos);
     this.tmpEuler.set(this.pitch, this.yaw, 0, 'YXZ');
     camera.quaternion.setFromEuler(this.tmpEuler);
     this.camera = camera;
 
-    // Balanced industrial laboratory lighting (high contrast without blowing out white rulers)
-    const hemi = new THREE.HemisphereLight(0xeef3f7, 0x6f7578, 0.78);
-    scene.add(hemi);
-
-    const keyLight = new THREE.DirectionalLight(0xfff7ec, 1.18);
-    keyLight.position.set(2.8, 4.4, 3.2);
-    keyLight.castShadow = !this.isSoftwareGl;
-    keyLight.shadow.mapSize.set(1024, 1024);
-    keyLight.shadow.camera.left = -4.2;
-    keyLight.shadow.camera.right = 4.2;
-    keyLight.shadow.camera.top = 3.6;
-    keyLight.shadow.camera.bottom = -2.0;
-    keyLight.shadow.camera.near = 0.5;
-    keyLight.shadow.camera.far = 12;
-    keyLight.shadow.bias = -0.0005;
-    keyLight.shadow.normalBias = 0.02;
-    scene.add(keyLight);
-
-    // Soft cool daylight fill from left laboratory windows
-    const fillLight = new THREE.DirectionalLight(0xd8e8f8, 0.45);
-    fillLight.position.set(-4.2, 2.8, 1.4);
-    scene.add(fillLight);
-
-    // Subtle overhead fill focused on instrumentation plane for crisp millimeter legibility
-    const rigFill = new THREE.PointLight(0xffffff, 0.65, 8.5, 1.6);
-    rigFill.position.set(-0.1, 2.80, -0.30);
-    scene.add(rigFill);
-
-    // Build complete procedural laboratory & hydraulic rig
+    // Assemble the baked bench with the live instruments and surrounding room.
     const maxAniso = renderer.capabilities.getMaxAnisotropy();
-    const maxTexSize = renderer.capabilities.maxTextureSize;
-    this.rig = buildLabAndRig(scene, config, maxAniso, maxTexSize, this.isSoftwareGl);
+    applyLabMaps(bench, room, maps, this.envRT.texture, maxAniso, this.lightingMode);
+    this.rig = buildLabAndRig(scene, bench, room, config, maxAniso, this.lightingMode);
     this.interactableById.clear();
     for (const item of this.rig.interactables) {
       this.interactableById.set(item.id, item);
@@ -290,18 +331,13 @@ export class LabSceneController {
     const loupeMesh = new THREE.Mesh(this.loupeCompositeGeo, this.loupeCompositeMat);
     loupeMesh.frustumCulled = false;
     this.loupeCompositeScene.add(loupeMesh);
-
-    if (!this.isSoftwareGl) {
-      renderer.compile(scene, camera);
-    }
   }
 
   public setPaused(paused: boolean): void {
     this.paused = paused;
     if (paused) {
       this.keys = {};
-      this.draggingLook = false;
-      this.draggingValve = null;
+      this.cancelPointerDrag();
       if (document.pointerLockElement === this.renderer?.domElement) {
         document.exitPointerLock?.();
       }
@@ -312,7 +348,7 @@ export class LabSceneController {
     this.clipboardOpen = open;
     if (open) {
       this.keys = {};
-      this.draggingLook = false;
+      this.cancelPointerDrag();
       if (document.pointerLockElement === this.renderer?.domElement) {
         document.exitPointerLock?.();
       }
@@ -323,8 +359,7 @@ export class LabSceneController {
     this.inspectionOpen = open;
     if (open) {
       this.keys = {};
-      this.draggingLook = false;
-      this.draggingValve = null;
+      this.cancelPointerDrag();
       this.clearHighlights();
       this.hovered = null;
       this.callbacks.onHoverChange(null);
@@ -348,6 +383,24 @@ export class LabSceneController {
     return this.activeZoom !== null;
   }
 
+  public captureMouse(): void {
+    if (!this.renderer || this.pointerLocked || this.paused || this.inspectionOpen
+      || this.activeZoom || this.returningFromZoom || this.clipboardOpen) return;
+    try {
+      void this.renderer.domElement.requestPointerLock?.()?.catch?.(() => {
+        // Drag-to-look remains available if the browser denies Pointer Lock.
+      });
+    } catch {
+      // Some browsers throw when Pointer Lock is unavailable.
+    }
+  }
+
+  public releaseMouse(): boolean {
+    if (!this.pointerLocked) return false;
+    document.exitPointerLock?.();
+    return true;
+  }
+
   public setLoupeState(
     active: boolean,
     screenX: number,
@@ -359,7 +412,7 @@ export class LabSceneController {
     this.loupeScreenX = screenX;
     this.loupeScreenY = screenY;
     this.loupeMag = THREE.MathUtils.clamp(magnification, 1.5, 6.0);
-    this.loupeDiameterPx = Math.max(120, Math.round(diameterPx));
+    this.loupeDiameterPx = Math.max(96, Math.round(diameterPx));
   }
 
   public setLoupeDragging(dragging: boolean): void {
@@ -403,10 +456,17 @@ export class LabSceneController {
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (el as HTMLElement).isContentEditable;
   }
 
-  private onWindowBlur = (): void => {
-    this.keys = {};
+  private cancelPointerDrag(): void {
+    this.dragPointerId = null;
     this.draggingLook = false;
     this.draggingValve = null;
+    this.lockedLookDelta.set(0, 0);
+  }
+
+  private onWindowBlur = (): void => {
+    this.keys = {};
+    this.cancelPointerDrag();
+    if (this.pointerLocked) document.exitPointerLock?.();
   };
 
   private onFocusIn = (e: FocusEvent): void => {
@@ -415,8 +475,7 @@ export class LabSceneController {
     const tag = target.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
       this.keys = {};
-      this.draggingLook = false;
-      this.draggingValve = null;
+      this.cancelPointerDrag();
     }
   };
 
@@ -432,6 +491,7 @@ export class LabSceneController {
     canvas.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onPointerCancel);
     canvas.addEventListener('wheel', this.onWheel, { passive: false });
     canvas.addEventListener('gesturestart', this.onGestureBlock, { passive: false });
     canvas.addEventListener('gesturechange', this.onGestureBlock, { passive: false });
@@ -455,6 +515,7 @@ export class LabSceneController {
     }
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onPointerCancel);
   }
 
   private onGestureBlock = (e: Event): void => {
@@ -478,7 +539,11 @@ export class LabSceneController {
   };
 
   private onPointerLockChange = (): void => {
+    this.freeLookPosition = null;
     this.pointerLocked = document.pointerLockElement === this.renderer?.domElement;
+    this.cancelPointerDrag();
+    // Pointer Lock can emit a recentering delta when the browser captures the cursor.
+    this.ignoreLockedMotionUntil = this.pointerLocked ? performance.now() + LOCK_SETTLE_MS : 0;
     this.callbacks.onPointerLockChange(this.pointerLocked);
     if (this.pointerLocked) {
       this.pointerNdc.set(0, 0);
@@ -525,9 +590,9 @@ export class LabSceneController {
       return;
     }
 
-    if (this.clipboardOpen) return;
+    if (this.clipboardOpen || this.dragPointerId !== null) return;
 
-    this.pointerDownPos.set(e.clientX, e.clientY);
+    this.dragPointerId = e.pointerId;
     this.lastPointerPos.set(e.clientX, e.clientY);
     this.pointerMovedDist = 0;
 
@@ -554,16 +619,30 @@ export class LabSceneController {
       return;
     }
 
-    // Otherwise start drag-to-look (seamless fallback when Pointer Lock isn't used/available)
+    // A background click captures the mouse for continuous viewing.
     if (!this.pointerLocked) {
-      this.draggingLook = true;
+      if (this.hovered) this.draggingLook = true;
+      else this.captureMouse();
     }
   };
 
-  private onPointerMove = (e: PointerEvent): void => {
-    if (this.paused) return;
+  private onPointerCancel = (e: PointerEvent): void => {
+    if (e.pointerId === this.dragPointerId) this.cancelPointerDrag();
+  };
 
+  private rotateView(dx: number, dy: number): void {
+    this.yaw -= dx;
+    this.pitch = THREE.MathUtils.clamp(this.pitch - dy, -MAX_LOOK_PITCH, MAX_LOOK_PITCH);
+  }
+
+  private onPointerMove = (e: PointerEvent): void => {
+    if (this.paused || this.inspectionOpen) return;
+    if (this.dragPointerId !== null) {
+      if (e.pointerId !== this.dragPointerId) return;
+      if ((e.buttons & 1) === 0) this.cancelPointerDrag();
+    }
     if (this.draggingValve) {
+      if (this.pointerLocked && performance.now() < this.ignoreLockedMotionUntil) return;
       const dx = this.pointerLocked ? e.movementX : e.clientX - this.lastPointerPos.x;
       const dy = this.pointerLocked ? e.movementY : e.clientY - this.lastPointerPos.y;
       this.lastPointerPos.set(e.clientX, e.clientY);
@@ -589,32 +668,23 @@ export class LabSceneController {
     }
 
     if (this.pointerLocked && !this.activeZoom && !this.clipboardOpen) {
-      const sensitivity = 0.0021;
-      this.yaw -= e.movementX * sensitivity;
-      this.pitch = THREE.MathUtils.clamp(
-        this.pitch - e.movementY * sensitivity,
-        -Math.PI * 0.42,
-        Math.PI * 0.42,
-      );
-      this.pointerNdc.set(0, 0);
-      this.pointerScreen.set(window.innerWidth / 2, window.innerHeight / 2);
-      this.performRaycast(false);
+      if (performance.now() >= this.ignoreLockedMotionUntil
+        && Number.isFinite(e.movementX) && Number.isFinite(e.movementY)) {
+        this.lockedLookDelta.x += e.movementX * LOCK_LOOK_SENSITIVITY;
+        this.lockedLookDelta.y += e.movementY * LOCK_LOOK_SENSITIVITY;
+      }
       return;
     }
 
-    if (this.draggingLook && !this.activeZoom && !this.clipboardOpen) {
-      const dx = e.clientX - this.lastPointerPos.x;
-      const dy = e.clientY - this.lastPointerPos.y;
-      this.lastPointerPos.set(e.clientX, e.clientY);
-      this.pointerMovedDist += Math.hypot(dx, dy);
-
-      const sensitivity = 0.0036;
-      this.yaw -= dx * sensitivity;
-      this.pitch = THREE.MathUtils.clamp(
-        this.pitch - dy * sensitivity,
-        -Math.PI * 0.42,
-        Math.PI * 0.42,
-      );
+    if (e.pointerType === 'mouse' && !this.activeZoom && !this.clipboardOpen) {
+      const previous = this.freeLookPosition;
+      this.freeLookPosition = { x: e.clientX, y: e.clientY };
+      if (previous) {
+        const dx = THREE.MathUtils.clamp(e.clientX - previous.x, -150, 150);
+        const dy = THREE.MathUtils.clamp(e.clientY - previous.y, -150, 150);
+        this.rotateView(dx * LOCK_LOOK_SENSITIVITY, dy * LOCK_LOOK_SENSITIVITY);
+      }
+      this.performRaycast(false);
       return;
     }
 
@@ -625,6 +695,8 @@ export class LabSceneController {
   };
 
   private onPointerUp = (e: PointerEvent): void => {
+    if (e.button !== 0 || e.pointerId !== this.dragPointerId) return;
+    this.dragPointerId = null;
     if (this.draggingValve) {
       const targetValve = this.draggingValve;
       const didDrag = this.valveDidDrag;
@@ -642,23 +714,11 @@ export class LabSceneController {
     if (this.draggingLook) {
       this.draggingLook = false;
       // Treat minimal movement as a clean click
-      if (this.pointerMovedDist < 6) {
+      if (this.pointerMovedDist < LOOK_DRAG_THRESHOLD_PX) {
         this.updatePointerCoords(e);
         this.performRaycast(true);
         if (this.hovered) {
           this.activateInteractable(this.hovered);
-        } else {
-          // Clicking empty laboratory space gently tries Pointer Lock (silent fallback if sandbox blocks it)
-          try {
-            const p = this.renderer.domElement.requestPointerLock?.() as unknown as Promise<void> | undefined;
-            if (p && typeof p.catch === 'function') {
-              p.catch(() => {
-                // Click-drag fallback remains active automatically
-              });
-            }
-          } catch {
-            // Ignore sandbox restriction
-          }
         }
       }
     }
@@ -670,7 +730,7 @@ export class LabSceneController {
 
     // When zoomed into an instrument:
     // - Plain wheel pans vertically along the scale (unchanged)
-    // - Shift + wheel with active loupe cycles loupe magnification (2.5× / 3× / 4×)
+    // - Shift + wheel with active loupe changes magnification
     // - Shift/Ctrl + wheel without loupe adjusts camera zoom distance
     if (this.activeZoom) {
       e.preventDefault();
@@ -786,6 +846,7 @@ export class LabSceneController {
     ) {
       return;
     }
+    if (!item.valvePreview || !this.bench || !this.panorama) return;
     this.clearHighlights();
     this.hovered = null;
     this.callbacks.onHoverChange(null);
@@ -796,6 +857,11 @@ export class LabSceneController {
       id: item.id,
       kind: item.kind,
       label: item.label,
+      model: item.valvePreview,
+      bench: this.bench,
+      room: this.rig.room,
+      panorama: this.panorama,
+      lightingMode: this.lightingMode,
     });
   }
 
@@ -850,7 +916,7 @@ export class LabSceneController {
   }
 
   private updatePointerCoords(e: PointerEvent): void {
-    if (this.pointerLocked) {
+    if (this.pointerLocked || e.pointerType === 'mouse') {
       this.pointerNdc.set(0, 0);
       this.pointerScreen.set(window.innerWidth / 2, window.innerHeight / 2);
       return;
@@ -895,8 +961,6 @@ export class LabSceneController {
 
   private performRaycast(force: boolean): void {
     const now = performance.now();
-    if (!force && now - this.lastRaycastMs < 40) return;
-    this.lastRaycastMs = now;
 
     if (this.activeZoom || this.clipboardOpen || this.paused || this.inspectionOpen) {
       if (this.hovered) {
@@ -913,6 +977,22 @@ export class LabSceneController {
       this.pointerScreen.set(window.innerWidth / 2, window.innerHeight / 2);
     }
 
+    if (!force) {
+      const interval = now - this.lastRaycastMs;
+      if (interval < 40) return;
+      // Refresh stationary hover occasionally for changing hoses and valve states.
+      if (interval < 250 &&
+        this.lastRaycastPosition.equals(this.camera.position) &&
+        this.lastRaycastRotation.equals(this.camera.quaternion) &&
+        this.lastRaycastPointer.equals(this.pointerNdc) &&
+        this.lastRaycastProjection.equals(this.camera.projectionMatrix)) return;
+    }
+    this.lastRaycastMs = now;
+    this.lastRaycastPosition.copy(this.camera.position);
+    this.lastRaycastRotation.copy(this.camera.quaternion);
+    this.lastRaycastPointer.copy(this.pointerNdc);
+    this.lastRaycastProjection.copy(this.camera.projectionMatrix);
+    this.camera.updateMatrixWorld();
     this.raycaster.setFromCamera(this.pointerNdc, this.camera);
     this.raycaster.far = INTERACT_DISTANCE;
 
@@ -1080,15 +1160,15 @@ export class LabSceneController {
   ): number {
     const desiredDist = refDist * ZOOM_TELE_DIST_SCALE;
 
-    // 1. Analytical clearance from laboratory walls (room interior: x in [-4.5, 5.3], z in [-2.6, 4.2])
+    // 1. Analytical clearance from the laboratory walls.
     let safeDist = desiredDist;
     if (Math.abs(normal.x) > 1e-4) {
-      const wallX = normal.x > 0 ? 5.10 : -4.30;
+      const wallX = normal.x > 0 ? LAB_BOUNDS.maxX - 0.2 : LAB_BOUNDS.minX + 0.2;
       const wallDistX = (wallX - targetPos.x) / normal.x;
       if (wallDistX > 0.12) safeDist = Math.min(safeDist, wallDistX);
     }
     if (Math.abs(normal.z) > 1e-4) {
-      const wallZ = normal.z > 0 ? 4.00 : -2.40;
+      const wallZ = normal.z > 0 ? LAB_BOUNDS.maxZ - 0.2 : LAB_BOUNDS.minZ + 0.2;
       const wallDistZ = (wallZ - targetPos.z) / normal.z;
       if (wallDistZ > 0.12) safeDist = Math.min(safeDist, wallDistZ);
     }
@@ -1226,7 +1306,7 @@ export class LabSceneController {
         this.frameId = window.setTimeout(poll, 5);
       } else {
         if (sync) gl.deleteSync(sync);
-        this.frameId = window.setTimeout(cb, 80);
+        this.frameId = requestAnimationFrame(cb);
       }
     };
     this.frameId = window.setTimeout(poll, 5);
@@ -1235,7 +1315,7 @@ export class LabSceneController {
   private ensureLoupeRenderTarget(): THREE.WebGLRenderTarget | null {
     if (!this.renderer || !this.loupeCompositeMat) return null;
     const dpr = this.renderer.getPixelRatio();
-    const desiredSize = Math.min(768, Math.max(128, Math.round(this.loupeDiameterPx * dpr)));
+    const desiredSize = Math.min(1024, Math.max(128, Math.round(this.loupeDiameterPx * dpr)));
     if (this.loupeRT && this.loupeRTSize === desiredSize) {
       return this.loupeRT;
     }
@@ -1273,42 +1353,28 @@ export class LabSceneController {
 
     const cw = Math.max(1, this.container.clientWidth);
     const ch = Math.max(1, this.container.clientHeight);
-    const normal = this.activeZoom.zoomNormal;
-
-    // Intersect screen cursor ray (respecting camera viewOffset) with the instrument scale plane
-    this.tmpLoupePlane.setFromNormalAndCoplanarPoint(normal, this.activeZoom.zoomTarget);
-    this.tmpLoupeNdc.set(
-      (this.loupeScreenX / cw) * 2 - 1,
-      -(this.loupeScreenY / ch) * 2 + 1,
+    // Render the exact screen crop at the requested optical magnification.
+    const crop = this.loupeDiameterPx / this.loupeMag;
+    const offsetX = this.camera.view?.enabled ? this.camera.view.offsetX : 0;
+    const offsetY = this.camera.view?.enabled ? this.camera.view.offsetY : 0;
+    this.loupeCamera.copy(this.camera);
+    this.loupeCamera.setViewOffset(
+      cw, ch,
+      offsetX + this.loupeScreenX - crop / 2,
+      offsetY + this.loupeScreenY - crop / 2,
+      crop, crop,
     );
-    this.raycaster.setFromCamera(this.tmpLoupeNdc, this.camera);
-    const hit = this.raycaster.ray.intersectPlane(this.tmpLoupePlane, this.tmpLoupeHit);
-    if (!hit) return;
-
-    // Exact orthographic frustum matching requested optical magnification (e.g. 2.5× / 3× / 4×)
-    const depth = Math.max(0.08, this.tmpCamOffset.subVectors(this.camera.position, this.tmpLoupeHit).dot(normal));
-    const visibleWorldH = 2 * depth * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
-    const metersPerCssPx = visibleWorldH / ch;
-    const orthoHalfM = Math.max(0.004, (this.loupeDiameterPx * metersPerCssPx) / (2 * this.loupeMag));
-
-    this.loupeCamera.left = -orthoHalfM;
-    this.loupeCamera.right = orthoHalfM;
-    this.loupeCamera.top = orthoHalfM;
-    this.loupeCamera.bottom = -orthoHalfM;
-    this.loupeCamera.near = 0.05;
-    this.loupeCamera.far = 3.0;
-    this.loupeCamera.updateProjectionMatrix();
-
-    this.loupeCamera.position.copy(this.tmpLoupeHit).addScaledVector(normal, 0.55);
-    this.loupeCamera.up.copy(this.upVec);
-    this.loupeCamera.lookAt(this.tmpLoupeHit);
     this.loupeCamera.updateMatrixWorld();
-
     // Pass 1: Render perpendicular high-DPR optical magnification into offscreen RT
-    this.renderer.setRenderTarget(rt);
-    this.renderer.clear();
-    this.renderer.render(this.scene, this.loupeCamera);
-    this.renderer.setRenderTarget(null);
+    const focusMeshes = this.activeZoom.focusMeshes;
+    if (focusMeshes) {
+      this.renderPiezoFocus(this.loupeCamera, focusMeshes, this.loupeDiameterPx, this.loupeDiameterPx, rt);
+    } else {
+      this.renderer.setRenderTarget(rt);
+      this.renderer.clear();
+      this.renderer.render(this.scene, this.loupeCamera);
+      this.renderer.setRenderTarget(null);
+    }
 
     // Pass 2: Composite crisp hardware-antialiased circular lens strictly inside setViewport/setScissor
     const d = this.loupeDiameterPx;
@@ -1336,6 +1402,17 @@ export class LabSceneController {
     }
   }
 
+  private renderPiezoFocus(
+    camera: THREE.Camera,
+    station: THREE.Mesh[],
+    width: number,
+    height: number,
+    output: THREE.WebGLRenderTarget | null,
+  ): void {
+    this.piezoFocusPass ??= new PiezoFocusPass(this.renderer);
+    this.piezoFocusPass.render(this.scene, camera, station, width, height, output);
+  }
+
   private tick = (now?: number): void => {
     if (this.destroyed) return;
     const tNow = now ?? performance.now();
@@ -1345,6 +1422,11 @@ export class LabSceneController {
     if (!this.paused) {
       this.elapsedSec += dt;
       this.engine.step(dt);
+      if (this.pointerLocked && !this.activeZoom && !this.clipboardOpen && !this.inspectionOpen) {
+        this.lockedLookDelta.clampLength(0, MAX_LOCK_TURN_PER_SEC * dt);
+        this.rotateView(this.lockedLookDelta.x, this.lockedLookDelta.y);
+      }
+      this.lockedLookDelta.set(0, 0);
       this.updateMovement(dt);
       this.updateCamera(dt);
 
@@ -1367,8 +1449,17 @@ export class LabSceneController {
       });
     }
 
-    this.renderer.render(this.scene, this.camera);
-    this.renderOpticalLoupe();
+    if (!this.inspectionOpen && !document.hidden) {
+      const fullDetail = !!this.activeZoom;
+      this.benchDetail?.update(this.camera, this.renderer.domElement.height, fullDetail);
+      const focusMeshes = this.activeZoom?.focusMeshes;
+      if (focusMeshes) {
+        this.renderPiezoFocus(this.camera, focusMeshes, this.container.clientWidth, this.container.clientHeight, null);
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
+      this.renderOpticalLoupe();
+    }
 
     if (this.isSoftwareGl) {
       this.afterDraw(() => this.tick());
@@ -1378,6 +1469,7 @@ export class LabSceneController {
   };
 
   public dispose(): void {
+    if (this.destroyed) return;
     this.destroyed = true;
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
@@ -1389,7 +1481,12 @@ export class LabSceneController {
     this.loupeRT?.dispose();
     this.loupeCompositeGeo?.dispose();
     this.loupeCompositeMat?.dispose();
+    this.piezoFocusPass?.dispose();
+    this.benchDetail?.dispose();
     this.rig?.dispose();
+    if (this.bench) disposeBench(this.bench);
+    if (this.room) disposeBench(this.room);
+    this.panorama?.dispose();
     this.envRT?.dispose();
     if (this.renderer) {
       this.renderer.dispose();

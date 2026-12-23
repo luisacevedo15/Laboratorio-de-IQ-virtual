@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ClipboardOverlay } from './components/ClipboardOverlay';
 import { ContextualReticle } from './components/ContextualReticle';
-import { LOUPE_MAG_LEVELS, LoupeMag, MagnifierOverlay } from './components/MagnifierOverlay';
+import { DEFAULT_LOUPE_MAG, LOUPE_MAG_LEVELS, LoupeMag, MagnifierOverlay } from './components/MagnifierOverlay';
 import { PauseMenu } from './components/PauseMenu';
 import { PreLabSetup } from './components/PreLabSetup';
 import { ReviewMode } from './components/ReviewMode';
 import { StopwatchWidget } from './components/StopwatchWidget';
 import { ValveInspectionView } from './components/ValveInspectionView';
 import { HoverInfo, LabSceneController, ValveInspectionInfo, ZoomInfo } from './scene/LabScene';
+import type { LabLightingMode } from './scene/labLighting';
 import { LabAudioEngine } from './sim/audio';
 import {
   createDefaultConfig,
@@ -23,6 +24,7 @@ type AppPhase = 'setup' | 'lab' | 'review';
 
 export default function App() {
   const [phase, setPhase] = useState<AppPhase>('setup');
+  const [lightingMode, setLightingMode] = useState<LabLightingMode>('normal');
   const [config, setConfig] = useState<SimConfig>(() => createDefaultConfig('perfil_2026'));
   const [notebook, setNotebook] = useState<NotebookData>(() => createEmptyNotebook());
   const [activeRun, setActiveRun] = useState<RunKey>('Q0');
@@ -31,7 +33,7 @@ export default function App() {
   const [hoverInfo, setHoverInfo] = useState<HoverInfo | null>(null);
   const [zoomInfo, setZoomInfo] = useState<ZoomInfo | null>(null);
   const [loupeActive, setLoupeActive] = useState(false);
-  const [loupeMag, setLoupeMag] = useState<LoupeMag>(3);
+  const [loupeMag, setLoupeMag] = useState<LoupeMag>(DEFAULT_LOUPE_MAG);
   const [inspectedValve, setInspectedValve] = useState<ValveInspectionInfo | null>(null);
   const [pointerLocked, setPointerLocked] = useState(false);
   const [clipboardOpen, setClipboardOpen] = useState(false);
@@ -39,6 +41,7 @@ export default function App() {
   const [muted, setMuted] = useState(false);
   const [timeScale, setTimeScale] = useState<1 | 5 | 10>(1);
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [benchLoading, setBenchLoading] = useState(false);
 
   // Physical stopwatch state (driven strictly by engine simTimeSec so 1x/5x/10x stays physically consistent)
   const [stopwatch, setStopwatch] = useState<StopwatchState>({
@@ -64,12 +67,13 @@ export default function App() {
   // Start a new laboratory session from PreLabSetup
   const enterLab = useCallback(() => {
     setWebglError(null);
+    setBenchLoading(true);
     setNotebook(createEmptyNotebook());
     setActiveRun('Q0');
     setHoverInfo(null);
     setZoomInfo(null);
     setLoupeActive(false);
-    setLoupeMag(3);
+    setLoupeMag(DEFAULT_LOUPE_MAG);
     setInspectedValve(null);
     setClipboardOpen(false);
     setPaused(false);
@@ -134,15 +138,16 @@ export default function App() {
       },
       onLoupeMagStep: (dir) => stepLoupeMag(dir),
       onPointerLockChange: (locked) => setPointerLocked(locked),
+      onReady: () => setBenchLoading(false),
       onWebGLError: (msg) => setWebglError(msg),
-    });
+    }, lightingMode);
     sceneRef.current = controller;
 
     return () => {
       controller.dispose();
       sceneRef.current = null;
     };
-  }, [phase, stepLoupeMag]);
+  }, [phase, lightingMode, stepLoupeMag]);
 
   // Dispose audio when leaving back to setup
   useEffect(() => {
@@ -248,6 +253,7 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Escape') {
         if (e.repeat) return;
+        if (sceneRef.current?.releaseMouse()) return;
         if (isInputFocused()) {
           (document.activeElement as HTMLElement).blur();
         }
@@ -438,7 +444,15 @@ export default function App() {
   }, []);
 
   if (phase === 'setup') {
-    return <PreLabSetup config={config} onChange={setConfig} onEnterLab={enterLab} />;
+    return (
+      <PreLabSetup
+        config={config}
+        onChange={setConfig}
+        onEnterLab={enterLab}
+        lightingMode={lightingMode}
+        onLightingChange={setLightingMode}
+      />
+    );
   }
 
   if (phase === 'review' && engineRef.current && reviewData) {
@@ -469,6 +483,12 @@ export default function App() {
         className={`h-full w-full ${hoverInfo && !pointerLocked ? 'cursor-pointer' : 'cursor-default'}`}
       />
 
+      {benchLoading && !webglError && (
+        <div role="status" className="fixed inset-0 z-50 grid place-items-center bg-slate-950 text-sm text-slate-200">
+          Cargando el banco hidráulico…
+        </div>
+      )}
+
       {webglError && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-6 text-center text-white">
           <div className="max-w-md rounded-lg border border-slate-700 bg-slate-900 p-6">
@@ -487,25 +507,10 @@ export default function App() {
 
       {/* Contextual First-Person Reticle (strictly Pointer Lock only, auto-hidden in overlays/zoom/pause) */}
       <ContextualReticle
-        visible={pointerLocked && !zoomInfo && !inspectedValve && !clipboardOpen && !paused}
+        visible={!zoomInfo && !inspectedValve && !clipboardOpen && !paused}
         focused={hoverInfo !== null}
         label={hoverInfo?.label ?? null}
       />
-
-      {/* Discreet minimal station/instrument label in free-cursor mode (no tooltip hints or readings) */}
-      {hoverInfo && !pointerLocked && !zoomInfo && !inspectedValve && !clipboardOpen && !paused && (
-        <div
-          className="pointer-events-none fixed z-20 select-none"
-          style={{
-            left: Math.min(window.innerWidth - 240, Math.max(16, hoverInfo.screenX + 16)),
-            top: Math.min(window.innerHeight - 40, Math.max(16, hoverInfo.screenY + 14)),
-          }}
-        >
-          <div className="rounded bg-slate-950/75 px-2 py-0.5 text-[11px] font-medium text-slate-100 shadow-sm">
-            {hoverInfo.label}
-          </div>
-        </div>
-      )}
 
       {/* Click-outside dark backdrop & dedicated 60% Left Valve Inspection 3D Viewport */}
       {inspectedValve && engineRef.current && audioRef.current && !paused && (
@@ -625,7 +630,19 @@ export default function App() {
       {/* Subtle one-line key reference at bottom center when walking freely (zero telemetry/numbers) */}
       {!zoomInfo && !inspectedValve && !clipboardOpen && !paused && !stopwatch.visible && (
         <div className="pointer-events-none fixed bottom-3 left-1/2 z-10 -translate-x-1/2 rounded bg-slate-950/70 px-3.5 py-1 text-[11px] text-slate-200 whitespace-nowrap">
-          WASD caminar · Ratón o arrastre mirar · Tab tablilla · T/Espacio cronómetro · Esc pausa
+          WASD caminar · Ratón para mirar · Tab tablilla · T/Espacio cronómetro · {pointerLocked ? 'Esc soltar ratón' : 'Esc pausa'}
+          {!pointerLocked && (
+            <button
+              type="button"
+              className="pointer-events-auto ml-2 rounded bg-slate-700 px-2 py-0.5 font-medium text-white hover:bg-slate-600"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                sceneRef.current?.captureMouse();
+              }}
+            >
+              Capturar ratón
+            </button>
+          )}
         </div>
       )}
 

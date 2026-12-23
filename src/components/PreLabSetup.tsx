@@ -1,11 +1,14 @@
 import React, { useState } from 'react';
 import { HelpLevel, PRESETS, PresetId, SEGMENT_SPECS, SimConfig } from '../sim/config';
 import { ChevronDown, ChevronUp, RefreshCw } from 'lucide-react';
+import type { LabLightingMode } from '../scene/labLighting';
 
 interface PreLabSetupProps {
   config: SimConfig;
   onChange: (next: SimConfig) => void;
   onEnterLab: () => void;
+  lightingMode: LabLightingMode;
+  onLightingChange: (mode: LabLightingMode) => void;
 }
 
 const HELP_OPTIONS: Array<{ id: HelpLevel; title: string; desc: string }> = [
@@ -26,7 +29,9 @@ const HELP_OPTIONS: Array<{ id: HelpLevel; title: string; desc: string }> = [
   },
 ];
 
-export const PreLabSetup: React.FC<PreLabSetupProps> = ({ config, onChange, onEnterLab }) => {
+export const PreLabSetup: React.FC<PreLabSetupProps> = ({
+  config, onChange, onEnterLab, lightingMode, onLightingChange,
+}) => {
   const [showGeometry, setShowGeometry] = useState(false);
 
   const selectPreset = (presetId: PresetId) => {
@@ -102,6 +107,25 @@ export const PreLabSetup: React.FC<PreLabSetupProps> = ({ config, onChange, onEn
             de apoyo. Todas las lecturas se obtienen directamente de las escalas graduadas y se anotan manualmente en
             la tablilla.
           </p>
+          <fieldset className="mt-5">
+            <legend className="mb-2 text-sm font-semibold text-slate-800">Iluminación</legend>
+            <div className="inline-flex gap-2">
+              {(['normal', 'tarde'] as const).map(mode => (
+                <label key={mode} className="cursor-pointer">
+                  <input
+                    className="peer sr-only"
+                    type="radio"
+                    name="lightingMode"
+                    checked={lightingMode === mode}
+                    onChange={() => onLightingChange(mode)}
+                  />
+                  <span className="block rounded-md border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 peer-checked:border-sky-700 peer-checked:bg-sky-50 peer-focus-visible:ring-2 peer-focus-visible:ring-sky-700">
+                    {mode === 'tarde' ? 'Tarde' : 'Normal'}
+                  </span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
         </div>
 
         <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
@@ -147,7 +171,7 @@ export const PreLabSetup: React.FC<PreLabSetupProps> = ({ config, onChange, onEn
               <dl className="mt-4 space-y-2.5 text-xs">
                 <div className="flex justify-between gap-4 border-b border-slate-100 pb-2">
                   <dt className="font-medium text-slate-700">Caminar y mirar</dt>
-                  <dd className="font-mono text-slate-600 text-right">WASD · Ratón o arrastre</dd>
+                  <dd className="font-mono text-slate-600 text-right">WASD · Ratón para mirar</dd>
                 </div>
                 <div className="flex justify-between gap-4 border-b border-slate-100 pb-2">
                   <dt className="font-medium text-slate-700">Válvulas (descarga y alimentación)</dt>

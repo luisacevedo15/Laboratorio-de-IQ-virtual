@@ -60,11 +60,11 @@ export const ClipboardOverlay: React.FC<ClipboardOverlayProps> = ({
     () => [
       {
         id: 'step_temp',
-        text: 'Acércate al termómetro montado en la tubería superior y anota T_agua (°C) en la hoja de datos.',
+        text: 'Acércate al termómetro del tanque de aforo y anota T_agua (°C) en la hoja de datos.',
       },
       {
         id: 'step_q0',
-        text: 'Con la válvula de descarga cerrada (Q0), lee el menisco de los 12 piezómetros (P1–P12) y comprueba el cero en el manómetro en U de Hg (15.0 cm).',
+        text: 'Con la válvula de descarga cerrada (Q0), lee los 12 piezómetros (P1–P12) y comprueba que ambos meniscos del manómetro de Hg coincidan con la marca roja de cero.',
       },
       {
         id: 'step_purge',

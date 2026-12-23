@@ -1,9 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { LabSceneController } from '../scene/LabScene';
 
-export const LOUPE_MAG_LEVELS = [2.5, 3, 4] as const;
+export const LOUPE_MAG_LEVELS = [1.5, 2, 2.5, 3] as const;
 export type LoupeMag = (typeof LOUPE_MAG_LEVELS)[number];
-export const LOUPE_DIAMETER_PX = 232;
+export const DEFAULT_LOUPE_MAG = LOUPE_MAG_LEVELS[2];
+
+function getLeftPanelWidth() {
+  const vw = window.innerWidth;
+  return vw - Math.min(540, vw * 0.48) - 16;
+}
+
+function getLensDiameter() {
+  return Math.max(96, Math.round(Math.min(540, window.innerHeight * 0.57, getLeftPanelWidth() - 24)));
+}
 
 interface MagnifierOverlayProps {
   visible: boolean;
@@ -31,6 +40,8 @@ export const MagnifierOverlay: React.FC<MagnifierOverlayProps> = ({
 }) => {
   const activeLensRef = useRef<HTMLDivElement | null>(null);
   const [draggingHandle, setDraggingHandle] = useState(false);
+  const [d, setDiameter] = useState(getLensDiameter);
+  const r = d / 2;
 
   const posRef = useRef({ x: 260, y: 320 });
   const targetRef = useRef({ x: 260, y: 320 });
@@ -38,12 +49,14 @@ export const MagnifierOverlay: React.FC<MagnifierOverlayProps> = ({
   const dragOffsetRef = useRef({ dx: 0, dy: 0 });
   const magRef = useRef(magnification);
   magRef.current = magnification;
+  const onStowRef = useRef(onStow);
+  onStowRef.current = onStow;
 
-  const getLeftPanelWidth = () => {
-    const vw = window.innerWidth;
-    const clipW = Math.min(540, vw * 0.48) + 16;
-    return Math.max(260, vw - clipW);
-  };
+  useEffect(() => {
+    const resize = () => setDiameter(getLensDiameter());
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, []);
 
   // Initialize lens neatly centered on the left instrument panel whenever activated
   useEffect(() => {
@@ -51,38 +64,39 @@ export const MagnifierOverlay: React.FC<MagnifierOverlayProps> = ({
       draggingRef.current = false;
       setDraggingHandle(false);
       sceneRef.current?.setLoupeDragging(false);
-      sceneRef.current?.setLoupeState(false, 0, 0, magRef.current, LOUPE_DIAMETER_PX);
+      sceneRef.current?.setLoupeState(false, 0, 0, magRef.current, d);
       return;
     }
 
     const leftW = getLeftPanelWidth();
     const initX = Math.round(leftW * 0.5);
-    const initY = Math.round(window.innerHeight * 0.48);
+    const initY = Math.round(window.innerHeight * 0.5);
     posRef.current = { x: initX, y: initY };
     targetRef.current = { x: initX, y: initY };
 
     if (activeLensRef.current) {
-      const r = LOUPE_DIAMETER_PX * 0.5;
       activeLensRef.current.style.transform = `translate3d(${initX - r}px, ${initY - r}px, 0)`;
     }
-    sceneRef.current?.setLoupeState(true, initX, initY, magRef.current, LOUPE_DIAMETER_PX);
+    sceneRef.current?.setLoupeState(true, initX, initY, magRef.current, d);
 
     const onPointerMove = (e: PointerEvent) => {
       const panelW = getLeftPanelWidth();
-      const pad = 42;
+      const pad = r + 7;
+      const clampX = (x: number) => Math.max(pad, Math.min(panelW - pad, x));
+      const clampY = (y: number) => Math.max(pad, Math.min(window.innerHeight - pad - 32, y));
       if (draggingRef.current) {
         const nx = e.clientX + dragOffsetRef.current.dx;
         const ny = e.clientY + dragOffsetRef.current.dy;
-        targetRef.current.x = Math.max(pad, Math.min(panelW + 32, nx));
-        targetRef.current.y = Math.max(pad, Math.min(window.innerHeight - pad, ny));
+        targetRef.current.x = clampX(nx);
+        targetRef.current.y = clampY(ny);
         return;
       }
 
       // Smoothly follow pointer ONLY inside the left instrument panel;
       // moving over the right clipboard parks the lens cleanly on the meniscus so the user can type readings!
       if (e.clientX >= 0 && e.clientX <= panelW - 14 && e.clientY >= 36 && e.clientY <= window.innerHeight - 46) {
-        targetRef.current.x = Math.max(pad, Math.min(panelW - pad, e.clientX));
-        targetRef.current.y = Math.max(pad, Math.min(window.innerHeight - pad, e.clientY));
+        targetRef.current.x = clampX(e.clientX);
+        targetRef.current.y = clampY(e.clientY);
       }
     };
 
@@ -95,7 +109,7 @@ export const MagnifierOverlay: React.FC<MagnifierOverlayProps> = ({
       // Dragging the loupe back onto the left edge of the clipboard stows it naturally!
       const panelW = getLeftPanelWidth();
       if (e.clientX >= panelW - 18) {
-        onStow();
+        onStowRef.current();
       }
     };
 
@@ -110,11 +124,10 @@ export const MagnifierOverlay: React.FC<MagnifierOverlayProps> = ({
 
       const x = posRef.current.x;
       const y = posRef.current.y;
-      const r = LOUPE_DIAMETER_PX * 0.5;
       if (activeLensRef.current) {
         activeLensRef.current.style.transform = `translate3d(${x - r}px, ${y - r}px, 0)`;
       }
-      sceneRef.current?.setLoupeState(true, x, y, magRef.current, LOUPE_DIAMETER_PX);
+      sceneRef.current?.setLoupeState(true, x, y, magRef.current, d);
       rafId = requestAnimationFrame(animate);
     };
 
@@ -128,11 +141,11 @@ export const MagnifierOverlay: React.FC<MagnifierOverlayProps> = ({
       window.removeEventListener('pointerup', onPointerUp);
       draggingRef.current = false;
       sceneRef.current?.setLoupeDragging(false);
-      sceneRef.current?.setLoupeState(false, 0, 0, magRef.current, LOUPE_DIAMETER_PX);
+      sceneRef.current?.setLoupeState(false, 0, 0, magRef.current, d);
     };
-  }, [visible, active, sceneRef, onStow]);
+  }, [visible, active, sceneRef, d, r]);
 
-  // Keep magnification synchronized immediately when user toggles 2.5× / 3× / 4×
+  // Keep magnification synchronized immediately when the user changes power.
   useEffect(() => {
     if (visible && active) {
       sceneRef.current?.setLoupeState(
@@ -140,10 +153,10 @@ export const MagnifierOverlay: React.FC<MagnifierOverlayProps> = ({
         posRef.current.x,
         posRef.current.y,
         magnification,
-        LOUPE_DIAMETER_PX,
+        d,
       );
     }
-  }, [visible, active, magnification, sceneRef]);
+  }, [visible, active, magnification, sceneRef, d]);
 
   if (!visible) return null;
 
@@ -157,9 +170,6 @@ export const MagnifierOverlay: React.FC<MagnifierOverlayProps> = ({
       dy: posRef.current.y - e.clientY,
     };
   };
-
-  const d = LOUPE_DIAMETER_PX;
-  const r = d / 2;
 
   return (
     <>
@@ -396,7 +406,7 @@ export const MagnifierOverlay: React.FC<MagnifierOverlayProps> = ({
             }}
           />
 
-          {/* Compact tactile rim collar buttons (optical lens power 2.5× / 3× / 4× + discreet stow) */}
+          {/* Lens power and stow controls */}
           <div
             onPointerDown={(e) => e.stopPropagation()}
             className="pointer-events-auto absolute -bottom-8 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full border border-amber-500/40 bg-slate-950/90 px-1.5 py-0.5 text-[10px] font-semibold text-slate-100 shadow-lg"
@@ -407,7 +417,7 @@ export const MagnifierOverlay: React.FC<MagnifierOverlayProps> = ({
                 e.stopPropagation();
                 onCycleMag();
               }}
-              title="Cambiar aumento óptico (2.5× / 3× / 4× o Shift + rueda)"
+title="Cambiar aumento óptico (1.5× / 2× / 2.5× / 3× o Shift + rueda)"
               className="rounded-full px-2 py-0.5 text-amber-200 hover:bg-slate-800 cursor-pointer"
             >
               {magnification}×
