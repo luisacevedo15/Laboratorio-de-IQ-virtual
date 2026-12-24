@@ -1,8 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { ValveInspectionInfo } from '../scene/LabScene';
 import { bindValvePose } from '../scene/benchValves';
-import { lightLab } from '../scene/labLighting';
+import { RenderClock } from '../scene/RenderClock';
 import { LabAudioEngine } from '../sim/audio';
 import { HydraulicEngine } from '../sim/engine';
 import { ArrowLeft, Lock, RotateCw } from 'lucide-react';
@@ -20,22 +20,6 @@ interface MotionCueState {
   kind: MotionCueKind;
   visible: boolean;
 }
-
-function detectSoftwareGl(): boolean {
-  try {
-    const canvas = document.createElement('canvas');
-    const gl = canvas.getContext('webgl2');
-    if (!gl) return true;
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-    const gpu = String(gl.getParameter(param) ?? '');
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
-  } catch {
-    return true;
-  }
-}
-
 
 export const ValveInspectionView: React.FC<ValveInspectionViewProps> = ({
   valve,
@@ -75,28 +59,23 @@ export const ValveInspectionView: React.FC<ValveInspectionViewProps> = ({
     };
   }, [valve.kind, engine]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const container = mountRef.current;
     const roomCanvas = roomCanvasRef.current;
     const roomContext = roomCanvas?.getContext('2d');
     if (!container || !roomCanvas || !roomContext) return;
 
-    const isSoftwareGl = detectSoftwareGl();
+    const { renderer, software: isSoftwareGl } = valve;
+    const host = renderer.domElement.parentElement;
+    if (!host) return;
+    const clear = renderer.getClearColor(new THREE.Color());
+    const alpha = renderer.getClearAlpha();
     const width = Math.max(1, container.clientWidth);
     const height = Math.max(1, container.clientHeight);
 
-    const renderer = new THREE.WebGLRenderer({
-      alpha: true,
-      antialias: !isSoftwareGl,
-      powerPreference: 'high-performance',
-    });
-    renderer.setSize(width, height);
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
-    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    // Lab drawing is suspended during inspection. Borrow its canvas, GPU
+    // resources and filtered HDR instead of rebuilding them at every click.
     renderer.setClearColor(0x000000, 0);
-    renderer.domElement.style.display = 'block';
-    renderer.domElement.style.width = '100%';
-    renderer.domElement.style.height = '100%';
     container.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
@@ -104,28 +83,13 @@ export const ValveInspectionView: React.FC<ValveInspectionViewProps> = ({
     roomScene.background = new THREE.Color(0xb8bcb8);
     const room = valve.room.clone(true);
     roomScene.add(room);
-    const envRT = lightLab(renderer, scene, valve.panorama, valve.lightingMode);
-    // Render targets belong to one WebGL context, even when the models are shared.
-    const localMaterials: THREE.MeshStandardMaterial[] = [];
-    const useLocalEnvironment = (mesh: THREE.Object3D) => {
-      if (mesh instanceof THREE.Mesh && mesh.material instanceof THREE.MeshStandardMaterial &&
-          mesh.material.envMap) {
-        const local = mesh.material.clone();
-        local.onBeforeCompile = mesh.material.onBeforeCompile;
-        local.customProgramCacheKey = mesh.material.customProgramCacheKey;
-        local.envMap = envRT.texture;
-        mesh.material = local;
-        localMaterials.push(local);
-      }
-    };
-    room.traverse(useLocalEnvironment);
-    roomScene.environment = envRT.texture;
-    roomScene.environmentIntensity = scene.environmentIntensity;
+    scene.environment = roomScene.environment = valve.environment;
+    scene.environmentIntensity = roomScene.environmentIntensity = valve.environmentIntensity;
 
     const camera = new THREE.PerspectiveCamera(36, width / height, 0.025, 45);
 
     const bench = valve.bench.clone(true);
-    bench.traverse(useLocalEnvironment);
+
     // The bench lives inside the scaled equipment assembly in the lab scene.
     if (valve.bench.parent) {
       valve.bench.parent.updateWorldMatrix(true, false);
@@ -348,7 +312,9 @@ export const ValveInspectionView: React.FC<ValveInspectionViewProps> = ({
       const w = Math.max(1, container.clientWidth);
       const h = Math.max(1, container.clientHeight);
       camera.aspect = w / h;
-      renderer.setSize(w, h);
+      if (roomCanvas.width === Math.round(w / 2) && roomCanvas.height === Math.round(h / 2) &&
+          dom.width === Math.floor(w * renderer.getPixelRatio()) && dom.height === Math.floor(h * renderer.getPixelRatio())) return;
+      renderer.setSize(w, h, false);
       roomCanvas.width = Math.max(1, Math.round(w / 2));
       roomCanvas.height = Math.max(1, Math.round(h / 2));
       cameraDirty = true;
@@ -385,9 +351,14 @@ export const ValveInspectionView: React.FC<ValveInspectionViewProps> = ({
       frameId = window.setTimeout(poll, 5);
     };
 
+    const clock = new RenderClock();
     const tick = (now?: number) => {
       if (destroyed) return;
       const tNow = now ?? performance.now();
+      if (!cameraDirty && !clock.due(tNow)) {
+        frameId = requestAnimationFrame(tick);
+        return;
+      }
       const dt = Math.min(0.05, Math.max(0.001, (tNow - lastTime) / 1000));
       lastTime = tNow;
 
@@ -424,9 +395,6 @@ export const ValveInspectionView: React.FC<ValveInspectionViewProps> = ({
       }
     };
 
-    if (!isSoftwareGl) {
-      renderer.compile(scene, camera);
-    }
     tick(performance.now());
 
     return () => {
@@ -438,11 +406,10 @@ export const ValveInspectionView: React.FC<ValveInspectionViewProps> = ({
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       dom.removeEventListener('wheel', onWheel);
-      localMaterials.forEach(material => material.dispose());
-      envRT.dispose();
-      renderer.dispose();
       if (dom.parentNode === container) {
-        container.removeChild(dom);
+        host.appendChild(dom);
+        renderer.setClearColor(clear, alpha);
+        renderer.setSize(Math.max(1, host.clientWidth), Math.max(1, host.clientHeight), false);
       }
     };
   }, [valve]);

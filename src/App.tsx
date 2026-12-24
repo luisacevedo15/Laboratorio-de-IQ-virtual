@@ -8,7 +8,6 @@ import { ReviewMode } from './components/ReviewMode';
 import { StopwatchWidget } from './components/StopwatchWidget';
 import { ValveInspectionView } from './components/ValveInspectionView';
 import { HoverInfo, LabSceneController, ValveInspectionInfo, ZoomInfo } from './scene/LabScene';
-import type { LabLightingMode } from './scene/labLighting';
 import { LabAudioEngine } from './sim/audio';
 import {
   createDefaultConfig,
@@ -24,7 +23,6 @@ type AppPhase = 'setup' | 'lab' | 'review';
 
 export default function App() {
   const [phase, setPhase] = useState<AppPhase>('setup');
-  const [lightingMode, setLightingMode] = useState<LabLightingMode>('normal');
   const [config, setConfig] = useState<SimConfig>(() => createDefaultConfig('perfil_2026'));
   const [notebook, setNotebook] = useState<NotebookData>(() => createEmptyNotebook());
   const [activeRun, setActiveRun] = useState<RunKey>('Q0');
@@ -140,14 +138,14 @@ export default function App() {
       onPointerLockChange: (locked) => setPointerLocked(locked),
       onReady: () => setBenchLoading(false),
       onWebGLError: (msg) => setWebglError(msg),
-    }, lightingMode);
+    });
     sceneRef.current = controller;
 
     return () => {
       controller.dispose();
       sceneRef.current = null;
     };
-  }, [phase, lightingMode, stepLoupeMag]);
+  }, [phase, stepLoupeMag]);
 
   // Dispose audio when leaving back to setup
   useEffect(() => {
@@ -449,8 +447,6 @@ export default function App() {
         config={config}
         onChange={setConfig}
         onEnterLab={enterLab}
-        lightingMode={lightingMode}
-        onLightingChange={setLightingMode}
       />
     );
   }

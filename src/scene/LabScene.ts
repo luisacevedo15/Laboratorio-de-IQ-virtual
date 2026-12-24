@@ -1,6 +1,7 @@
+import { RenderClock } from './RenderClock';
 import * as THREE from 'three';
 import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
-import { lightLab, LAB_BOUNDS, applyLabMaps, loadLabMaps, labEnvironmentFile, type LabLightingMode } from './labLighting';
+import { lightLab, LAB_BOUNDS, applyLabMaps, loadLabMaps, LAB_ENVIRONMENT_FILE } from './labLighting';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { LabAudioEngine } from '../sim/audio';
 import { HoseId, SimConfig } from '../sim/config';
@@ -51,8 +52,10 @@ export interface ValveInspectionInfo {
   model: THREE.Object3D;
   bench: THREE.Group;
   room: THREE.Group;
-  panorama: THREE.DataTexture;
-  lightingMode: LabLightingMode;
+  renderer: THREE.WebGLRenderer;
+  environment: THREE.Texture | null;
+  environmentIntensity: number;
+  software: boolean;
 }
 
 export interface LabSceneCallbacks {
@@ -100,6 +103,7 @@ export class LabSceneController {
   private panorama: THREE.DataTexture | null = null;
 
   // Animation loop state
+  private readonly renderClock = new RenderClock();
   private frameId = 0;
   private destroyed = false;
   private paused = false;
@@ -206,7 +210,6 @@ export class LabSceneController {
     engine: HydraulicEngine,
     audio: LabAudioEngine,
     callbacks: LabSceneCallbacks,
-    private readonly lightingMode: LabLightingMode,
   ) {
     this.container = container;
     this.engine = engine;
@@ -222,8 +225,8 @@ export class LabSceneController {
     const [bench, room, hdr, maps] = await Promise.allSettled([
       loader.loadAsync(root + 'banco_p1.glb'),
       loader.loadAsync(root + 'entorno_lab_iqo071.glb'),
-      new HDRLoader().loadAsync(root + labEnvironmentFile(this.lightingMode)),
-      loadLabMaps(root, this.lightingMode),
+      new HDRLoader().loadAsync(root + LAB_ENVIRONMENT_FILE),
+      loadLabMaps(root),
     ]);
     if (this.destroyed || bench.status === 'rejected' || room.status === 'rejected' ||
         hdr.status === 'rejected' || maps.status === 'rejected') {
@@ -261,6 +264,11 @@ export class LabSceneController {
       }
       this.bindEvents();
       this.onResize();
+      // Prepare the offscreen scene and blur programs behind the loading screen.
+      const station = this.rig.interactables.find(item => item.focusMeshes)?.focusMeshes;
+      if (station && !this.isSoftwareGl) {
+        this.renderPiezoFocus(this.camera, station, this.container.clientWidth, this.container.clientHeight, null);
+      }
       this.lastTimestamp = performance.now();
       this.tick(this.lastTimestamp);
       this.callbacks.onReady?.();
@@ -278,6 +286,7 @@ export class LabSceneController {
     const height = Math.max(1, this.container.clientHeight);
 
     const renderer = new THREE.WebGLRenderer({
+      alpha: true, // The same canvas also overlays the blurred valve background.
       antialias: !this.isSoftwareGl,
       powerPreference: 'high-performance',
     });
@@ -297,7 +306,7 @@ export class LabSceneController {
     scene.fog = new THREE.FogExp2(0xb8bcb8, 0.016);
     this.scene = scene;
 
-    this.envRT = lightLab(renderer, scene, panorama, this.lightingMode);
+    this.envRT = lightLab(renderer, scene, panorama);
 
     // Camera
     const camera = new THREE.PerspectiveCamera(58, width / height, 0.04, 45);
@@ -311,8 +320,8 @@ export class LabSceneController {
 
     // Assemble the baked bench with the live instruments and surrounding room.
     const maxAniso = renderer.capabilities.getMaxAnisotropy();
-    applyLabMaps(bench, room, maps, this.envRT.texture, maxAniso, this.lightingMode);
-    this.rig = buildLabAndRig(scene, bench, room, config, maxAniso, this.lightingMode);
+    applyLabMaps(bench, room, maps, this.envRT.texture, maxAniso);
+    this.rig = buildLabAndRig(scene, bench, room, config, maxAniso);
     this.interactableById.clear();
     for (const item of this.rig.interactables) {
       this.interactableById.set(item.id, item);
@@ -357,6 +366,7 @@ export class LabSceneController {
 
   public setInspectionOpen(open: boolean): void {
     this.inspectionOpen = open;
+    this.renderClock.reset();
     if (open) {
       this.keys = {};
       this.cancelPointerDrag();
@@ -535,7 +545,7 @@ export class LabSceneController {
     const h = Math.max(1, this.container.clientHeight);
     this.camera.aspect = w / h;
     this.applyCameraProjectionOffset();
-    this.renderer.setSize(w, h);
+    if (this.renderer.domElement.parentNode === this.container) this.renderer.setSize(w, h, false);
   };
 
   private onPointerLockChange = (): void => {
@@ -860,8 +870,10 @@ export class LabSceneController {
       model: item.valvePreview,
       bench: this.bench,
       room: this.rig.room,
-      panorama: this.panorama,
-      lightingMode: this.lightingMode,
+      renderer: this.renderer,
+      environment: this.scene.environment,
+      environmentIntensity: this.scene.environmentIntensity,
+      software: this.isSoftwareGl,
     });
   }
 
@@ -906,6 +918,10 @@ export class LabSceneController {
         document.exitPointerLock?.();
       }
 
+      if (this.isFixedDetailZoom(item)) {
+        this.updateCamera(0, true);
+        this.renderClock.reset();
+      }
       this.callbacks.onZoomChange({
         id: item.id,
         kind: item.kind,
@@ -1201,7 +1217,7 @@ export class LabSceneController {
     return Math.max(0.14, safeDist);
   }
 
-  private updateCamera(dt: number): void {
+  private updateCamera(dt: number, snap = false): void {
     if (this.activeZoom && this.activeZoom.zoomTarget && this.activeZoom.zoomNormal) {
       const targetY = this.activeZoom.getDynamicZoomY
         ? this.activeZoom.getDynamicZoomY()
@@ -1245,21 +1261,17 @@ export class LabSceneController {
       // Enforce minimum height above floor so 0 cm AFORO readings never graze or clip the floor
       this.tmpCamGoal.y = Math.max(0.10, this.tmpCamGoal.y);
 
-      // Smooth damped low-parallax telephoto front dolly
-      const k = 9.0;
-      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, this.tmpCamGoal.x, k, dt);
-      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, this.tmpCamGoal.y, k, dt);
-      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, this.tmpCamGoal.z, k, dt);
-
+      // Frame the first reading immediately. Keep smoothing for wheel-driven panning.
+      const blend = snap ? 1 : 1 - Math.exp(-9 * dt);
+      this.camera.position.lerp(this.tmpCamGoal, blend);
       this.tmpLookMat.lookAt(this.camera.position, this.tmpTargetPos, this.upVec);
       this.tmpGoalQuat.setFromRotationMatrix(this.tmpLookMat);
-      this.camera.quaternion.slerp(this.tmpGoalQuat, 1 - Math.exp(-k * dt));
-
-      this.currentFov = THREE.MathUtils.damp(this.currentFov, targetFov, k, dt);
+      this.camera.quaternion.slerp(this.tmpGoalQuat, blend);
+      this.currentFov = THREE.MathUtils.lerp(this.currentFov, targetFov, blend);
       const cw = Math.max(1, this.container.clientWidth);
       const clipOccW = Math.min(540, cw * 0.48) + 16;
       const targetOffsetFrac = THREE.MathUtils.clamp(clipOccW / (2 * cw), 0.16, 0.26);
-      this.zoomViewOffsetFrac = THREE.MathUtils.damp(this.zoomViewOffsetFrac, targetOffsetFrac, k, dt);
+      this.zoomViewOffsetFrac = THREE.MathUtils.lerp(this.zoomViewOffsetFrac, targetOffsetFrac, blend);
       this.applyCameraProjectionOffset();
     } else if (this.returningFromZoom) {
       const k = 10.0;
@@ -1449,7 +1461,7 @@ export class LabSceneController {
       });
     }
 
-    if (!this.inspectionOpen && !document.hidden) {
+    if (!this.inspectionOpen && !document.hidden && this.renderClock.due(tNow)) {
       const fullDetail = !!this.activeZoom;
       this.benchDetail?.update(this.camera, this.renderer.domElement.height, fullDetail);
       const focusMeshes = this.activeZoom?.focusMeshes;

@@ -16,7 +16,7 @@ import {
 } from './liquidMaterials';
 import hosePaths from './hosePaths.json';
 
-import { EQUIPMENT_VISUAL_SCALE, type LabLightingMode } from './labLighting';
+import { EQUIPMENT_VISUAL_SCALE } from './labLighting';
 
 export type InteractableKind =
   | 'discharge_valve'
@@ -134,7 +134,6 @@ export function buildLabAndRig(
   room: THREE.Group,
   config: SimConfig,
   maxAnisotropy: number,
-  lightingMode: LabLightingMode,
 ): RigBuildResult {
   const initialSceneChildren = new Set(scene.children);
   const disposables: Array<{ dispose: () => void }> = [];
@@ -236,12 +235,10 @@ export function buildLabAndRig(
   const matTankWater = track(new THREE.MeshPhysicalMaterial({
     color: 0x2077c6, roughness: 0.14, transparent: true, opacity: 0.78,
   }));
-  if (lightingMode === 'tarde') {
-    matTankWater.emissive.copy(matTankWater.color).multiplyScalar(.23);
-    matWaterOptical.uniforms.uCenterColor.value.setHex(0x70cbff);
-    matWaterOptical.uniforms.uMidColor.value.setHex(0x237ec5);
-    matWaterOptical.uniforms.uContactGlint.value.setHex(0xc0eaff);
-  }
+  matTankWater.emissive.copy(matTankWater.color).multiplyScalar(.23);
+  matWaterOptical.uniforms.uCenterColor.value.setHex(0x369fea);
+  matWaterOptical.uniforms.uMidColor.value.setHex(0x1266a8);
+  matWaterOptical.uniforms.uContactGlint.value.setHex(0xc0eaff);
   const matCollider = track(new THREE.MeshBasicMaterial({ visible: false }));
   const collider = (parent: THREE.Object3D, size: [number, number, number], pos: [number, number, number]) => {
     const mesh = new THREE.Mesh(track(new THREE.BoxGeometry(...size)), matCollider);
@@ -302,9 +299,7 @@ export function buildLabAndRig(
     const water = tube(anchor, inner, 1, lo, matWaterOptical, 3);
     const cap = 0.0015;
     const meniscusMaterial = track(createWaterMeniscusMaterial(cap, inner));
-    if (lightingMode === 'tarde') {
-      meniscusMaterial.uniforms.uBodyWater.value.setHex(0x399ee0);
-    }
+    meniscusMaterial.uniforms.uBodyWater.value.setHex(0x2285cc);
     const meniscus = new THREE.Mesh(
       track(createConcaveMeniscusGeometry(inner, cap, 48)),
       meniscusMaterial,
@@ -376,11 +371,9 @@ export function buildLabAndRig(
   const thermBulbY = 0.025;
   const tempH = 0.25 * THREE.MathUtils.clamp(config.waterTempC / 50, 0, 1);
   const matAlcohol = track(new THREE.MeshStandardMaterial({ color: 0xc91e1e, roughness: 0.3 }));
-  if (lightingMode === 'tarde') {
-    thermBoard.material.emissiveMap = thermScale;
-    thermBoard.material.emissive.setScalar(.16);
-    matAlcohol.emissive.copy(matAlcohol.color).multiplyScalar(.18);
-  }
+  thermBoard.material.emissiveMap = thermScale;
+  thermBoard.material.emissive.setScalar(.16);
+  matAlcohol.emissive.copy(matAlcohol.color).multiplyScalar(.18);
   const bulb = new THREE.Mesh(track(new THREE.SphereGeometry(0.008, 16, 12)), matAlcohol);
   bulb.position.set(0, thermBulbY, 0.022);
   thermAnchor.add(bulb);

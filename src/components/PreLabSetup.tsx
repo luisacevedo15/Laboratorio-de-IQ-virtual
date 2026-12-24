@@ -1,14 +1,11 @@
 import React, { useState } from 'react';
 import { HelpLevel, PRESETS, PresetId, SEGMENT_SPECS, SimConfig } from '../sim/config';
-import { ChevronDown, ChevronUp, RefreshCw } from 'lucide-react';
-import type { LabLightingMode } from '../scene/labLighting';
+import { ChevronDown, ChevronUp, GripVertical, Mouse, MousePointer2, RefreshCw } from 'lucide-react';
 
 interface PreLabSetupProps {
   config: SimConfig;
   onChange: (next: SimConfig) => void;
   onEnterLab: () => void;
-  lightingMode: LabLightingMode;
-  onLightingChange: (mode: LabLightingMode) => void;
 }
 
 const HELP_OPTIONS: Array<{ id: HelpLevel; title: string; desc: string }> = [
@@ -29,8 +26,21 @@ const HELP_OPTIONS: Array<{ id: HelpLevel; title: string; desc: string }> = [
   },
 ];
 
+function Keycap({ children }: { children: string }) {
+  return <kbd className="inline-flex h-6 min-w-6 items-center justify-center rounded border border-slate-300 border-b-2 bg-slate-50 px-1.5 font-mono font-semibold text-slate-800">{children}</kbd>;
+}
+
+function Control({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-2 last:border-0 last:pb-0">
+      <dt className="font-medium text-slate-700">{label}</dt>
+      <dd className="flex shrink-0 flex-wrap items-center justify-end gap-1 text-slate-700">{children}</dd>
+    </div>
+  );
+}
+
 export const PreLabSetup: React.FC<PreLabSetupProps> = ({
-  config, onChange, onEnterLab, lightingMode, onLightingChange,
+  config, onChange, onEnterLab,
 }) => {
   const [showGeometry, setShowGeometry] = useState(false);
 
@@ -107,25 +117,6 @@ export const PreLabSetup: React.FC<PreLabSetupProps> = ({
             de apoyo. Todas las lecturas se obtienen directamente de las escalas graduadas y se anotan manualmente en
             la tablilla.
           </p>
-          <fieldset className="mt-5">
-            <legend className="mb-2 text-sm font-semibold text-slate-800">Iluminación</legend>
-            <div className="inline-flex gap-2">
-              {(['normal', 'tarde'] as const).map(mode => (
-                <label key={mode} className="cursor-pointer">
-                  <input
-                    className="peer sr-only"
-                    type="radio"
-                    name="lightingMode"
-                    checked={lightingMode === mode}
-                    onChange={() => onLightingChange(mode)}
-                  />
-                  <span className="block rounded-md border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 peer-checked:border-sky-700 peer-checked:bg-sky-50 peer-focus-visible:ring-2 peer-focus-visible:ring-sky-700">
-                    {mode === 'tarde' ? 'Tarde' : 'Normal'}
-                  </span>
-                </label>
-              ))}
-            </div>
-          </fieldset>
         </div>
 
         <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
@@ -144,6 +135,7 @@ export const PreLabSetup: React.FC<PreLabSetupProps> = ({
                     <button
                       key={opt.id}
                       type="button"
+                      aria-pressed={active}
                       onClick={() => onChange({ ...config, helpLevel: opt.id })}
                       className={`w-full rounded-md border p-3.5 text-left transition-colors cursor-pointer ${
                         active
@@ -169,26 +161,35 @@ export const PreLabSetup: React.FC<PreLabSetupProps> = ({
             <section className="rounded-lg border border-slate-200 bg-white p-6">
               <h2 className="font-display text-base font-semibold text-slate-900">Controles dentro de la sala</h2>
               <dl className="mt-4 space-y-2.5 text-xs">
-                <div className="flex justify-between gap-4 border-b border-slate-100 pb-2">
-                  <dt className="font-medium text-slate-700">Caminar y mirar</dt>
-                  <dd className="font-mono text-slate-600 text-right">WASD · Ratón para mirar</dd>
-                </div>
-                <div className="flex justify-between gap-4 border-b border-slate-100 pb-2">
-                  <dt className="font-medium text-slate-700">Válvulas (descarga y alimentación)</dt>
-                  <dd className="font-mono text-slate-600 text-right">Arrastrar o rueda del mouse</dd>
-                </div>
-                <div className="flex justify-between gap-4 border-b border-slate-100 pb-2">
-                  <dt className="font-medium text-slate-700">Leer instrumentos / Purgar aire</dt>
-                  <dd className="font-mono text-slate-600 text-right">Clic directo en escala o manguera</dd>
-                </div>
-                <div className="flex justify-between gap-4 border-b border-slate-100 pb-2">
-                  <dt className="font-medium text-slate-700">Tablilla en mano (Guía / Datos)</dt>
-                  <dd className="font-mono text-slate-600 text-right">Tab o C</dd>
-                </div>
-                <div className="flex justify-between gap-4">
-                  <dt className="font-medium text-slate-700">Cronómetro de aforo (0–5–10–15 cm)</dt>
-                  <dd className="font-mono text-slate-600 text-right">Espacio (Lap) · R (Reiniciar)</dd>
-                </div>
+                <Control label="Caminar y mirar">
+                  {['W', 'A', 'S', 'D'].map(key => <Keycap key={key}>{key}</Keycap>)}
+                  <Mouse size={16} role="img" aria-label="Mover el ratón para mirar"><title>Mover el ratón para mirar</title></Mouse>
+                </Control>
+                <Control label="Maniobrar válvulas">
+                  <MousePointer2 size={16} role="img" aria-label="Arrastrar"><title>Arrastrar</title></MousePointer2>
+                  <GripVertical size={16} role="img" aria-label="Girar la rueda del ratón"><title>Girar la rueda del ratón</title></GripVertical>
+                </Control>
+                <Control label="Leer instrumentos o purgar aire">
+                  <MousePointer2 size={16} role="img" aria-label="Clic en la escala o manguera"><title>Clic en la escala o manguera</title></MousePointer2>
+                </Control>
+                <Control label="Tablilla">
+                  <Keycap>Tab</Keycap><Keycap>C</Keycap>
+                </Control>
+                <Control label="Lupa durante la inspección">
+                  <Keycap>L</Keycap>
+                </Control>
+                <Control label="Mostrar u ocultar el cronómetro">
+                  <Keycap>T</Keycap>
+                </Control>
+                <Control label="Iniciar o marcar un tiempo">
+                  <Keycap>Espacio</Keycap>
+                </Control>
+                <Control label="Reiniciar el cronómetro">
+                  <Keycap>R</Keycap>
+                </Control>
+                <Control label="Cerrar inspección o pausar">
+                  <Keycap>Esc</Keycap>
+                </Control>
               </dl>
             </section>
           </div>
