@@ -6,6 +6,8 @@ interface StopwatchWidgetProps {
   stopwatch: StopwatchState;
   timeScale: 1 | 5 | 10;
   hiddenByZoom: boolean;
+  lapLabels?: string[];
+  showCumulative?: boolean;
   onStartOrLap: () => void;
   onReset: () => void;
   onTimeScaleChange: (scale: 1 | 5 | 10) => void;
@@ -24,6 +26,8 @@ export const StopwatchWidget: React.FC<StopwatchWidgetProps> = ({
   stopwatch,
   timeScale,
   hiddenByZoom,
+  lapLabels = ['0→5 cm', '5→10 cm', '10→15 cm'],
+  showCumulative = false,
   onStartOrLap,
   onReset,
   onTimeScaleChange,
@@ -57,7 +61,7 @@ export const StopwatchWidget: React.FC<StopwatchWidgetProps> = ({
     );
   }
 
-  const lapLabels = ['0→5 cm', '5→10 cm', '10→15 cm'];
+  let runningCum = 0;
 
   return (
     <div
@@ -66,7 +70,7 @@ export const StopwatchWidget: React.FC<StopwatchWidgetProps> = ({
     >
       <div className="relative flex items-center">
         {/* Main molded polymer handheld stopwatch body */}
-        <div className="relative w-56 rounded-2xl border-2 border-slate-700 bg-gradient-to-b from-slate-800 to-slate-900 p-3.5 text-slate-100 shadow-2xl">
+        <div className="relative w-60 rounded-2xl border-2 border-slate-700 bg-gradient-to-b from-slate-800 to-slate-900 p-3.5 text-slate-100 shadow-2xl">
           {/* Top physical plunger buttons */}
           <div className="mb-2.5 flex items-center justify-between gap-2">
             <button
@@ -97,18 +101,28 @@ export const StopwatchWidget: React.FC<StopwatchWidgetProps> = ({
               {formatChrono(stopwatch.elapsedSec)}
             </div>
 
-            {/* 3 Lap slots: L1 0→5 cm, L2 5→10 cm, L3 10→15 cm with dark high-contrast LCD ink */}
+            {/* Lap slots (3 laps for P1-P3, 6 intervals with Δt + Σt for P4) */}
             <div className="mt-2 space-y-0.5 border-t border-[#091209]/35 pt-1.5 text-[10px] font-mono tabular-nums">
-              {lapLabels.map((lbl, idx) => (
-                <div key={lbl} className="flex justify-between">
-                  <span className="font-bold text-[#0c180c]">
-                    L{idx + 1} {lbl}
-                  </span>
-                  <span className="font-extrabold text-[#071007]">
-                    {stopwatch.lapsSec[idx] !== undefined ? `${stopwatch.lapsSec[idx].toFixed(2)} s` : '--.-- s'}
-                  </span>
-                </div>
-              ))}
+              {lapLabels.map((lbl, idx) => {
+                const lapVal = stopwatch.lapsSec[idx];
+                if (lapVal !== undefined) runningCum += lapVal;
+                return (
+                  <div key={lbl} className="flex justify-between gap-1.5">
+                    <span className="font-bold text-[#0c180c]">
+                      L{idx + 1} {lbl}
+                    </span>
+                    <span className="font-extrabold text-[#071007]">
+                      {lapVal !== undefined
+                        ? showCumulative
+                          ? `${lapVal.toFixed(1)}s (${runningCum.toFixed(1)}s)`
+                          : `${lapVal.toFixed(2)} s`
+                        : showCumulative
+                        ? '--.-s (--.-s)'
+                        : '--.-- s'}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           </div>
 

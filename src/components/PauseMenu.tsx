@@ -28,7 +28,7 @@ export const PauseMenu: React.FC<PauseMenuProps> = ({
       <div className="w-full max-w-md rounded-lg border border-slate-700 bg-slate-900 p-6 text-slate-100 shadow-2xl">
         <p className="text-xs text-slate-400">Práctica en pausa</p>
         <h2 className="mt-1 font-display text-xl font-bold text-white">
-          Laboratorio IQO071 — Práctica 1
+          Laboratorio IQO071 — Práctica 1,2,3,4
         </h2>
 
         <div className="mt-5 space-y-2.5">

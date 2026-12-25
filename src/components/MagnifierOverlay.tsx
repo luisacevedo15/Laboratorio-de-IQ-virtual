@@ -1,5 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { LabSceneController } from '../scene/LabScene';
+
+export interface LoupeSceneHost {
+  setLoupeState: (active: boolean, screenX: number, screenY: number, magnification: number, diameterPx: number) => void;
+  setLoupeDragging: (dragging: boolean) => void;
+}
 
 export const LOUPE_MAG_LEVELS = [1.5, 2, 2.5, 3] as const;
 export type LoupeMag = (typeof LOUPE_MAG_LEVELS)[number];
@@ -18,7 +22,7 @@ interface MagnifierOverlayProps {
   visible: boolean;
   active: boolean;
   magnification: LoupeMag;
-  sceneRef: React.RefObject<LabSceneController | null>;
+  sceneRef: React.RefObject<LoupeSceneHost | null>;
   onActivate: () => void;
   onStow: () => void;
   onCycleMag: () => void;

@@ -157,3 +157,137 @@ export function applyLabMaps(
   outside.raycast = () => {};
   room.add(outside);
 }
+
+const roomAtlases = ['piso', 'muros', 'techo', 'utileria', 'herrajes'] as const;
+const roomEveningColors = ['techo', 'piso'] as const;
+export type RoomOnlyMaps = Record<typeof roomAtlases[number] | 'rugosidad', THREE.Texture>
+  & Partial<Record<`color_${typeof roomEveningColors[number]}`, THREE.Texture>>;
+
+/** Loads only the shared laboratory room lightmaps & roughness for practices using custom/procedural benches */
+export async function loadRoomOnlyMaps(root: string): Promise<RoomOnlyMaps> {
+  const loader = new THREE.TextureLoader();
+  const lightmapFolder = 'luz/tarde/';
+  const files: Array<{ key: string; file: string; lightmap: boolean }> = [
+    ...roomAtlases.map((key) => ({ key, file: lightmapFolder + key + '.png', lightmap: true })),
+    { key: 'rugosidad', file: 'luz/rugosidad.png', lightmap: false },
+    ...roomEveningColors.map((name) => ({
+      key: 'color_' + name,
+      file: lightmapFolder + 'color_' + name + '.jpg',
+      lightmap: false,
+    })),
+  ];
+  const results = await Promise.allSettled(
+    files.map(async ({ key, file, lightmap }) => {
+      const texture = await loader.loadAsync(root + file);
+      texture.name = key;
+      texture.flipY = false;
+      if (key !== 'rugosidad') texture.colorSpace = THREE.SRGBColorSpace;
+      if (lightmap && key !== 'muros') texture.channel = 1;
+      return texture;
+    }),
+  );
+  const maps = {} as RoomOnlyMaps;
+  for (const result of results) {
+    if (result.status === 'fulfilled') maps[result.value.name as keyof RoomOnlyMaps] = result.value;
+  }
+  const failed = results.find((r) => r.status === 'rejected');
+  if (failed) {
+    Object.values(maps).forEach((map) => map.dispose());
+    throw failed.reason;
+  }
+  return maps;
+}
+
+/** Applies baked afternoon lightmaps and environment reflections to the shared lab room GLB */
+export function applyRoomOnlyMaps(
+  room: THREE.Group,
+  maps: RoomOnlyMaps,
+  environment: THREE.Texture,
+  anisotropy: number,
+): void {
+  room.traverse((object) => {
+    if (!(object instanceof THREE.Mesh)) return;
+    const material = object.material as THREE.MeshStandardMaterial;
+    if (material.name === 'LAB_vidrio') {
+      material.transparent = true;
+      material.depthWrite = false;
+      return;
+    }
+    const key = material.name.replace(/^LAB_/, '') as typeof roomAtlases[number];
+    if (!roomAtlases.includes(key) || !object.geometry.hasAttribute('uv1')) return;
+
+    if (key === 'muros') {
+      maps.muros.anisotropy = Math.min(4, anisotropy);
+      object.material = new THREE.MeshBasicMaterial({
+        name: material.name,
+        map: maps.muros,
+        toneMapped: false,
+        fog: false,
+        side: material.side,
+      });
+      material.map?.dispose();
+      material.dispose();
+      return;
+    }
+
+    const color = maps[`color_${key}` as keyof RoomOnlyMaps];
+    if (color) {
+      material.map?.dispose();
+      material.map = color;
+    }
+    material.lightMap = maps[key];
+    material.lightMapIntensity = (key !== 'piso' ? 12 : 4) * Math.PI;
+
+    if (key === 'techo') {
+      if (material.map) material.map.anisotropy = Math.min(4, anisotropy);
+      object.material = new THREE.MeshBasicMaterial({
+        name: material.name,
+        map: material.map,
+        lightMap: maps[key],
+        lightMapIntensity: material.lightMapIntensity,
+        fog: false,
+        side: material.side,
+      });
+      material.dispose();
+      return;
+    }
+
+    const ambient = { piso: 0.72, herrajes: 0.15 } as const;
+    if (key in ambient) {
+      material.envMap = environment;
+      material.envMapIntensity = ambient[key as keyof typeof ambient];
+      material.lightMapIntensity *= 0.91;
+      refineLabSurface(material, key, EQUIPMENT_VISUAL_SCALE);
+    }
+
+    material.fog = false;
+    if (material.map) material.map.anisotropy = Math.min(8, anisotropy);
+    if (key === 'piso') {
+      material.roughness = 0.47;
+      material.roughnessMap = maps.rugosidad;
+      if (material.map) material.map.anisotropy = anisotropy;
+      material.roughnessMap.anisotropy = 1;
+      material.lightMap.anisotropy = Math.min(4, anisotropy);
+    } else if (key === 'utileria') {
+      object.material = new THREE.MeshBasicMaterial({
+        name: material.name,
+        map: material.map,
+        lightMap: material.lightMap,
+        lightMapIntensity: material.lightMapIntensity,
+        fog: false,
+      });
+      material.dispose();
+    }
+  });
+
+  const outside = new THREE.Mesh(
+    new THREE.SphereGeometry(19, 48, 24),
+    new THREE.MeshBasicMaterial({ color: 0xeaf1f9, side: THREE.BackSide, fog: false, toneMapped: false }),
+  );
+  const { left, right, rear, front } = lighting.bounds;
+  outside.position.set((left + right) / 2, 1.6, (rear + front) / 2);
+  outside.renderOrder = 10;
+  outside.raycast = () => {};
+  room.add(outside);
+}
+

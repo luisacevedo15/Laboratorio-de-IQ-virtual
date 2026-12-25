@@ -222,8 +222,24 @@ export class LabSceneController {
   private async load(config: SimConfig): Promise<void> {
     const root = import.meta.env.BASE_URL;
     const loader = new GLTFLoader();
+    const loadBench = async () => {
+      const urls = [
+        root + 'banco_p1.gltf',
+        root + 'banco_p1.glb',
+        'https://raw.githubusercontent.com/luisacevedo15/Laboratorio-de-IQ-virtual/main/public/banco_p1.glb',
+      ];
+      let lastError: unknown;
+      for (const url of urls) {
+        try {
+          return await loader.loadAsync(url);
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      throw lastError;
+    };
     const [bench, room, hdr, maps] = await Promise.allSettled([
-      loader.loadAsync(root + 'banco_p1.glb'),
+      loadBench(),
       loader.loadAsync(root + 'entorno_lab_iqo071.glb'),
       new HDRLoader().loadAsync(root + LAB_ENVIRONMENT_FILE),
       loadLabMaps(root),
@@ -235,7 +251,20 @@ export class LabSceneController {
       if (room.status === 'fulfilled') disposeBench(room.value.scene);
       if (hdr.status === 'fulfilled') hdr.value.dispose();
       if (!this.destroyed) {
-        console.error('Recursos del laboratorio', [bench, room, hdr, maps].filter(r => r.status === 'rejected'));
+        const failed = [
+          ['banco', bench],
+          ['sala', room],
+          ['hdr', hdr],
+          ['mapas', maps],
+        ]
+          .filter(([, r]) => (r as PromiseSettledResult<unknown>).status === 'rejected')
+          .map(([name, r]) => {
+            const reason = (r as PromiseRejectedResult).reason;
+            const status = reason?.response?.status;
+            const url = reason?.response?.url;
+            return { name, status, url, message: reason?.message ?? String(reason) };
+          });
+        console.error('Recursos del laboratorio', failed);
         this.callbacks.onWebGLError?.('No se pudo cargar el banco, la sala o su iluminación.');
       }
       return;
